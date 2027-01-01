@@ -1371,7 +1371,25 @@ impl Tokenizer {
     /// a token-slice boundary, as the Hugging Face ByteLevel decoder does.
     pub fn decode(&self, ids: &[u32]) -> Result<String, String> {
         if matches!(self.pre, PreTokenizer::Gemma) {
-            return Err("byte-level decoding is unavailable for the Gemma tokenizer".into());
+            let mut bytes = Vec::new();
+            for &id in ids {
+                if let Some(a) = self.added.iter().find(|a| a.id == id) {
+                    bytes.extend_from_slice(a.content.as_bytes());
+                } else if self.kinds.get(id as usize).is_some_and(|&k| k != KIND_ABSENT) {
+                    let e = self.entry(id as usize);
+                    if e.len() == 6 && e.starts_with(b"<0x") && e[5] == b'>' {
+                        if let Some(b) = std::str::from_utf8(&e[3..5]).ok().and_then(|s| u8::from_str_radix(s, 16).ok()) {
+                            bytes.push(b);
+                            continue;
+                        }
+                    }
+                    let s = String::from_utf8_lossy(e);
+                    bytes.extend_from_slice(s.replace('\u{2581}', " ").as_bytes());
+                } else {
+                    return Err(format!("tokenizer cannot decode token ID {id}"));
+                }
+            }
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
         }
         let mut bytes = Vec::new();
         for &id in ids {
