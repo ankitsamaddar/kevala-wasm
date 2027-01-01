@@ -17,13 +17,13 @@
     "rust",
     "browser"
   ],
-  "homepage": "https://bvolpato.github.io/kevala/",
+  "homepage": "https://github.com/ankitsamaddar/kevala-wasm",
   "bugs": {
-    "url": "https://github.com/bvolpato/kevala/issues"
+    "url": "https://github.com/ankitsamaddar/kevala-wasm/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/bvolpato/kevala.git"
+    "url": "git+https://github.com/ankitsamaddar/kevala-wasm.git"
   },
   "license": "Apache-2.0",
   "author": "Bruno Volpato <brunocvcunha@gmail.com>",

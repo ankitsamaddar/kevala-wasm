@@ -31,8 +31,8 @@ Repository guide for AI coding agents working in `ankitsamaddar/kevala-wasm` (fo
 Parity delta between `simd128` and `relaxed-simd`: `1.16e-6`.
 
 ## Build & Release Rules
-- **CI triggers ONLY on `v*` tag pushes and manual `workflow_dispatch`** (`.github/workflows/build-wasm.yml`) to avoid burning GitHub Actions minutes on routine branch pushes.
-- Upstream npm `release.yml` is intentionally disabled/removed in this fork.
+- **CI triggers:** `.github/workflows/build-wasm.yml` runs on `v*` tag pushes and manual `workflow_dispatch`.
+- Upstream npm workflows (`ci.yml`, `release.yml`) have been removed from this fork.
 - Release workflow builds both `kevala_wasm_s128.wasm` and `kevala_wasm_rs.wasm`, runs Node 22 export validation, packages `.zip` / `.tar.gz` / `.wasm.gz` + `SHA256SUMS.txt`, updates `CHANGELOG.md` from git commit history, and publishes a GitHub Release.
 - To release:
   ```sh
