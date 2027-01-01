@@ -2,6 +2,21 @@
 
 All notable changes to `kevala-wasm` are documented in this file.
 
+## v0.2.5-wasm (2027-01-01)
+
+### Performance
+- perf(gemma3,ci): 32-token batched prefill matmul (6.3x fewer weight reads) and actions/cache@v5 (`72eca07`, ankit)
+- perf(gemma3,wasm): reuse PrefillScratch across calls and export kevala_compile_tokenizer_v2 (`f73435b`, ankit)
+
+### Documentation
+- docs: update CHANGELOG.md for v0.2.4-wasm (`1a17bab`, github-actions[bot])
+- docs: update CHANGELOG.md for v0.2.3-wasm (`04ef279`, github-actions[bot])
+
+### Maintenance & CI
+- ci: add opt-in nightly build-wasm-mt workflow for shared-memory WASM (`bce53d5`, ankit)
+
+**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.2.4-wasm...v0.2.5-wasm
+
 ## v0.2.4-wasm (2027-01-01)
 
 ### Performance
