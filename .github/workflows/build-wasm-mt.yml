@@ -40,6 +40,20 @@ jobs:
             -Z build-std=panic_abort,std \
             -p kevala-wasm
           cp target/wasm32-unknown-unknown/release/kevala_wasm.wasm dist-mt/kevala_wasm_mt_s128.wasm
+
+      - name: Build shared-memory relaxed-simd MT (.wasm)
+        env:
+          RUSTFLAGS: >-
+            -C target-feature=+simd128,+relaxed-simd,+atomics,+bulk-memory,+mutable-globals
+            -C link-arg=--shared-memory
+            -C link-arg=--import-memory
+            -C link-arg=--max-memory=2147483648
+            -C link-arg=--export=__stack_pointer
+        run: |
+          cargo +nightly build --release --target wasm32-unknown-unknown \
+            -Z build-std=panic_abort,std \
+            -p kevala-wasm
+          cp target/wasm32-unknown-unknown/release/kevala_wasm.wasm dist-mt/kevala_wasm_mt_rs.wasm
           cp js/thread.js dist-mt/
           cp js/sw.js dist-mt/
           sha256sum dist-mt/* > dist-mt/SHA256SUMS.txt

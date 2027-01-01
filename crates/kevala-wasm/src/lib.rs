@@ -1112,6 +1112,30 @@ pub extern "C" fn kevala_tile_probe() {
     }
 }
 
+/// Entry point called by persistent helper Workers in `js/thread.js`.
+#[no_mangle]
+pub extern "C" fn worker_loop() {
+    kevala::mt::worker_loop();
+}
+
+/// Sets the number of active helper worker threads (0 = single-threaded, 1 = 2T total, 3 = 4T total).
+#[no_mangle]
+pub extern "C" fn kevala_mt_set_workers(n: u32) {
+    kevala::mt::set_workers(n);
+}
+
+/// Returns the number of helper worker threads currently registered and parked in `worker_loop()`.
+#[no_mangle]
+pub extern "C" fn kevala_mt_worker_count() -> u32 {
+    kevala::mt::worker_count()
+}
+
+/// Wakes and cleanly exits all parked helper worker threads.
+#[no_mangle]
+pub extern "C" fn kevala_mt_shutdown() {
+    kevala::mt::shutdown();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

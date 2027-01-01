@@ -481,6 +481,7 @@ mod q_simd {
         hsum_f32x4(acc) - 8.0 * m
     }
 
+    #[inline]
     pub fn matvec_q4_0_preq(
         data: &[u8],
         scales: &[f32],
@@ -491,8 +492,23 @@ mod q_simd {
         xb: &[f32],
         out: &mut [f32],
     ) {
+        matvec_q4_0_preq_rows(data, scales, 0, rows, cols, xq, xs, xb, out);
+    }
+
+    pub fn matvec_q4_0_preq_rows(
+        data: &[u8],
+        scales: &[f32],
+        r_start: usize,
+        r_end: usize,
+        cols: usize,
+        xq: &[i8],
+        xs: &[f32],
+        xb: &[f32],
+        out: &mut [f32],
+    ) {
         let bpr = cols / 32;
         let stride_d = bpr * 16;
+        let rows = r_end;
         unsafe {
             let w_data = data.as_ptr();
             let w_scales = scales.as_ptr();
@@ -504,7 +520,7 @@ mod q_simd {
             #[cfg(target_feature = "relaxed-simd")]
             let zero = i32x4_splat(0);
 
-            let mut r = 0usize;
+            let mut r = r_start;
             while r + 4 <= rows {
                 let rb0 = w_data.add(r * stride_d);
                 let rb1 = w_data.add((r + 1) * stride_d);
@@ -583,6 +599,7 @@ mod q_simd {
         }
     }
 
+    #[inline]
     pub fn argmax_q4_0_preq(
         data: &[u8],
         scales: &[f32],
@@ -592,8 +609,22 @@ mod q_simd {
         xs: &[f32],
         xb: &[f32],
     ) -> (u32, f32) {
+        argmax_q4_0_preq_rows(data, scales, 0, rows, cols, xq, xs, xb)
+    }
+
+    pub fn argmax_q4_0_preq_rows(
+        data: &[u8],
+        scales: &[f32],
+        r_start: usize,
+        r_end: usize,
+        cols: usize,
+        xq: &[i8],
+        xs: &[f32],
+        xb: &[f32],
+    ) -> (u32, f32) {
         let bpr = cols / 32;
         let stride_d = bpr * 16;
+        let rows = r_end;
         let mut best_id = 0u32;
         let mut best_v = f32::NEG_INFINITY;
         unsafe {
@@ -606,7 +637,7 @@ mod q_simd {
             #[cfg(target_feature = "relaxed-simd")]
             let zero = i32x4_splat(0);
 
-            let mut r = 0usize;
+            let mut r = r_start;
             while r + 4 <= rows {
                 let rb0 = w_data.add(r * stride_d);
                 let rb1 = w_data.add((r + 1) * stride_d);
@@ -731,6 +762,7 @@ mod q_simd {
         hsum_f32x4(acc)
     }
 
+    #[inline]
     pub fn matvec_q8_preq(
         q: &[i8],
         scales: &[f32],
@@ -741,8 +773,23 @@ mod q_simd {
         xs: &[f32],
         out: &mut [f32],
     ) {
+        matvec_q8_preq_rows(q, scales, 0, rows, cols, block, xq, xs, out);
+    }
+
+    pub fn matvec_q8_preq_rows(
+        q: &[i8],
+        scales: &[f32],
+        r_start: usize,
+        r_end: usize,
+        cols: usize,
+        block: usize,
+        xq: &[i8],
+        xs: &[f32],
+        out: &mut [f32],
+    ) {
         let bpr = cols / block;
         let sub_per_block = block / 32;
+        let rows = r_end;
         unsafe {
             let qp = q.as_ptr();
             let sp = scales.as_ptr();
@@ -750,7 +797,7 @@ mod q_simd {
             let xs_p = xs.as_ptr();
             let out_p = out.as_mut_ptr();
 
-            let mut r = 0usize;
+            let mut r = r_start;
             while r + 4 <= rows {
                 let rq0 = qp.add(r * cols);
                 let rq1 = qp.add((r + 1) * cols);
@@ -813,6 +860,7 @@ mod q_simd {
         }
     }
 
+    #[inline]
     pub fn argmax_q8_preq(
         q: &[i8],
         scales: &[f32],
@@ -822,8 +870,22 @@ mod q_simd {
         xq: &[i8],
         xs: &[f32],
     ) -> (u32, f32) {
+        argmax_q8_preq_rows(q, scales, 0, rows, cols, block, xq, xs)
+    }
+
+    pub fn argmax_q8_preq_rows(
+        q: &[i8],
+        scales: &[f32],
+        r_start: usize,
+        r_end: usize,
+        cols: usize,
+        block: usize,
+        xq: &[i8],
+        xs: &[f32],
+    ) -> (u32, f32) {
         let bpr = cols / block;
         let sub_per_block = block / 32;
+        let rows = r_end;
         let mut best_id = 0u32;
         let mut best_v = f32::NEG_INFINITY;
         unsafe {
@@ -832,7 +894,7 @@ mod q_simd {
             let xq_p = xq.as_ptr();
             let xs_p = xs.as_ptr();
 
-            let mut r = 0usize;
+            let mut r = r_start;
             while r + 4 <= rows {
                 let rq0 = qp.add(r * cols);
                 let rq1 = qp.add((r + 1) * cols);
@@ -1070,10 +1132,28 @@ mod q_simd {
     }
     /// Batched Q4_0 matmul (`t_len <= 32`): keeps each weight row hot in L1d cache and
     /// processes tokens in 4-wide register tiles so accumulators never spill to stack.
+    #[inline]
     pub fn matmul_q4_0_batch(
         data: &[u8],
         scales: &[f32],
         rows: usize,
+        cols: usize,
+        t_len: usize,
+        xq: &[i8],
+        xs: &[f32],
+        xb: &[f32],
+        xq_stride: usize,
+        out: &mut [f32],
+        out_stride: usize,
+    ) {
+        matmul_q4_0_batch_rows(data, scales, 0, rows, cols, t_len, xq, xs, xb, xq_stride, out, out_stride);
+    }
+
+    pub fn matmul_q4_0_batch_rows(
+        data: &[u8],
+        scales: &[f32],
+        r_start: usize,
+        r_end: usize,
         cols: usize,
         t_len: usize,
         xq: &[i8],
@@ -1097,7 +1177,7 @@ mod q_simd {
             #[cfg(target_feature = "relaxed-simd")]
             let zero = i32x4_splat(0);
 
-            for r in 0..rows {
+            for r in r_start..r_end {
                 let rb = w_data.add(r * stride_d);
                 let rs = w_scales.add(r * bpr);
                 let mut t0 = 0usize;
@@ -1192,10 +1272,28 @@ mod q_simd {
 
     /// Batched Q8 matmul (`t_len <= 32`): keeps each weight row hot in L1d cache and
     /// processes tokens in 4-wide register tiles so accumulators never spill to stack.
+    #[inline]
     pub fn matmul_q8_batch(
         q: &[i8],
         scales: &[f32],
         rows: usize,
+        cols: usize,
+        block: usize,
+        t_len: usize,
+        xq: &[i8],
+        xs: &[f32],
+        xq_stride: usize,
+        out: &mut [f32],
+        out_stride: usize,
+    ) {
+        matmul_q8_batch_rows(q, scales, 0, rows, cols, block, t_len, xq, xs, xq_stride, out, out_stride);
+    }
+
+    pub fn matmul_q8_batch_rows(
+        q: &[i8],
+        scales: &[f32],
+        r_start: usize,
+        r_end: usize,
         cols: usize,
         block: usize,
         t_len: usize,
@@ -1216,7 +1314,7 @@ mod q_simd {
             let xs_p = xs.as_ptr();
             let out_p = out.as_mut_ptr();
 
-            for r in 0..rows {
+            for r in r_start..r_end {
                 let rb = w_data.add(r * cols);
                 let rs = w_scales.add(r * sb_per_row);
                 let mut t0 = 0usize;
@@ -1311,6 +1409,14 @@ fn matvec_preq(
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
                 let _ = x;
+                #[cfg(target_feature = "atomics")]
+                {
+                    let nw = crate::mt::active_workers();
+                    if nw > 0 && rows >= 64 {
+                        mt_dispatch_matvec_q4(nw, data, scales, rows, cols, xq, xs, xb, out);
+                        return;
+                    }
+                }
                 q_simd::matvec_q4_0_preq(data, scales, rows, cols, xq, xs, xb, out);
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1326,6 +1432,14 @@ fn matvec_preq(
             if t.block % 32 == 0 {
                 if let crate::kernels::Mat::Q8 { q, scales, block, .. } = store.mat(t) {
                     let _ = (x, xb);
+                    #[cfg(target_feature = "atomics")]
+                    {
+                        let nw = crate::mt::active_workers();
+                        if nw > 0 && rows >= 64 {
+                            mt_dispatch_matvec_q8(nw, q, scales, rows, cols, block, xq, xs, out);
+                            return;
+                        }
+                    }
                     q_simd::matvec_q8_preq(q, scales, rows, cols, block, xq, xs, out);
                     return;
                 }
@@ -1431,6 +1545,14 @@ fn matmul_batch_preq(
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
                 let _ = x;
+                #[cfg(target_feature = "atomics")]
+                {
+                    let nw = crate::mt::active_workers();
+                    if nw > 0 && rows >= 64 {
+                        mt_dispatch_batch_q4(nw, data, scales, rows, cols, t_len, xq, xs, xb, cols, out, rows);
+                        return;
+                    }
+                }
                 q_simd::matmul_q4_0_batch(data, scales, rows, cols, t_len, xq, xs, xb, cols, out, rows);
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1450,6 +1572,14 @@ fn matmul_batch_preq(
             if t.block % 32 == 0 {
                 if let crate::kernels::Mat::Q8 { q, scales, block, .. } = store.mat(t) {
                     let _ = (x, xb, bpr);
+                    #[cfg(target_feature = "atomics")]
+                    {
+                        let nw = crate::mt::active_workers();
+                        if nw > 0 && rows >= 64 {
+                            mt_dispatch_batch_q8(nw, q, scales, rows, cols, block, t_len, xq, xs, cols, out, rows);
+                            return;
+                        }
+                    }
                     q_simd::matmul_q8_batch(q, scales, rows, cols, block, t_len, xq, xs, cols, out, rows);
                     return;
                 }
@@ -1718,6 +1848,13 @@ impl Gemma3Engine {
                 let (data, scales, rows, _, _) = self.store.q4_0_view(&self.embed);
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                 {
+                    #[cfg(target_feature = "atomics")]
+                    {
+                        let nw = crate::mt::active_workers();
+                        if nw > 0 && rows >= 64 {
+                            return mt_dispatch_argmax_q4(nw, data, scales, rows, cols, &sc.xq[..cols], &sc.xs[..bpr], &sc.xb[..bpr]);
+                        }
+                    }
                     return q_simd::argmax_q4_0_preq(data, scales, rows, cols, &sc.xq[..cols], &sc.xs[..bpr], &sc.xb[..bpr]);
                 }
                 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1738,15 +1875,15 @@ impl Gemma3Engine {
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                 if self.embed.block % 32 == 0 {
                     if let crate::kernels::Mat::Q8 { q, scales, block, .. } = self.store.mat(&self.embed) {
-                        return q_simd::argmax_q8_preq(
-                            q,
-                            scales,
-                            self.embed.rows(),
-                            cols,
-                            block,
-                            &sc.xq[..cols],
-                            &sc.xs[..bpr],
-                        );
+                        let rows = self.embed.rows();
+                        #[cfg(target_feature = "atomics")]
+                        {
+                            let nw = crate::mt::active_workers();
+                            if nw > 0 && rows >= 64 {
+                                return mt_dispatch_argmax_q8(nw, q, scales, rows, cols, block, &sc.xq[..cols], &sc.xs[..bpr]);
+                            }
+                        }
+                        return q_simd::argmax_q8_preq(q, scales, rows, cols, block, &sc.xq[..cols], &sc.xs[..bpr]);
                     }
                 }
                 let mut best_id = 0u32;
@@ -2323,4 +2460,286 @@ impl Model for Gemma3Engine {
     fn as_any(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// Executes the currently published `crate::mt::TASK` row slice for thread `tid` of `n_total`.
+#[allow(unused_variables)]
+pub fn mt_exec_job(tid: usize, n_total: usize) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+    unsafe {
+        use core::sync::atomic::Ordering;
+        let t = &crate::mt::TASK;
+        let kind = t.kind.load(Ordering::Relaxed);
+        let rows = t.rows.load(Ordering::Relaxed);
+        let (r0, r1) = crate::mt::row_range(rows, tid, n_total);
+        if r0 >= r1 {
+            if kind == crate::mt::JOB_Q4_ARGMAX || kind == crate::mt::JOB_Q8_ARGMAX {
+                t.argmax_id[tid].store(0, Ordering::Relaxed);
+                t.argmax_val[tid].store(f32::NEG_INFINITY.to_bits(), Ordering::Relaxed);
+            }
+            return;
+        }
+        let cols = t.cols.load(Ordering::Relaxed);
+        let bpr = cols / 32;
+        let w_data = t.w_data.load(Ordering::Relaxed);
+        let w_scales = t.w_scales.load(Ordering::Relaxed);
+        let xq_p = t.xq.load(Ordering::Relaxed) as *const i8;
+        let xs_p = t.xs.load(Ordering::Relaxed) as *const f32;
+        let xb_p = t.xb.load(Ordering::Relaxed) as *const f32;
+        let out_p = t.out.load(Ordering::Relaxed) as *mut f32;
+        match kind {
+            crate::mt::JOB_Q4_MATVEC => {
+                let data = core::slice::from_raw_parts(w_data as *const u8, rows * bpr * 16);
+                let scales = core::slice::from_raw_parts(w_scales as *const f32, rows * bpr);
+                let xq = core::slice::from_raw_parts(xq_p, cols);
+                let xs = core::slice::from_raw_parts(xs_p, bpr);
+                let xb = core::slice::from_raw_parts(xb_p, bpr);
+                let out = core::slice::from_raw_parts_mut(out_p, rows);
+                q_simd::matvec_q4_0_preq_rows(data, scales, r0, r1, cols, xq, xs, xb, out);
+            }
+            crate::mt::JOB_Q8_MATVEC => {
+                let block = t.block.load(Ordering::Relaxed);
+                let sb_per_row = cols / block;
+                let q = core::slice::from_raw_parts(w_data as *const i8, rows * cols);
+                let scales = core::slice::from_raw_parts(w_scales as *const f32, rows * sb_per_row);
+                let xq = core::slice::from_raw_parts(xq_p, cols);
+                let xs = core::slice::from_raw_parts(xs_p, bpr);
+                let out = core::slice::from_raw_parts_mut(out_p, rows);
+                q_simd::matvec_q8_preq_rows(q, scales, r0, r1, cols, block, xq, xs, out);
+            }
+            crate::mt::JOB_Q4_BATCH => {
+                let t_len = t.t_len.load(Ordering::Relaxed);
+                let xq_stride = t.stride.load(Ordering::Relaxed);
+                let out_stride = t.out_stride.load(Ordering::Relaxed);
+                let data = core::slice::from_raw_parts(w_data as *const u8, rows * bpr * 16);
+                let scales = core::slice::from_raw_parts(w_scales as *const f32, rows * bpr);
+                let xq = core::slice::from_raw_parts(xq_p, t_len * xq_stride);
+                let xs = core::slice::from_raw_parts(xs_p, t_len * bpr);
+                let xb = core::slice::from_raw_parts(xb_p, t_len * bpr);
+                let out = core::slice::from_raw_parts_mut(out_p, t_len * out_stride);
+                q_simd::matmul_q4_0_batch_rows(data, scales, r0, r1, cols, t_len, xq, xs, xb, xq_stride, out, out_stride);
+            }
+            crate::mt::JOB_Q8_BATCH => {
+                let block = t.block.load(Ordering::Relaxed);
+                let t_len = t.t_len.load(Ordering::Relaxed);
+                let xq_stride = t.stride.load(Ordering::Relaxed);
+                let out_stride = t.out_stride.load(Ordering::Relaxed);
+                let sb_per_row = cols / block;
+                let q = core::slice::from_raw_parts(w_data as *const i8, rows * cols);
+                let scales = core::slice::from_raw_parts(w_scales as *const f32, rows * sb_per_row);
+                let xq = core::slice::from_raw_parts(xq_p, t_len * xq_stride);
+                let xs = core::slice::from_raw_parts(xs_p, t_len * bpr);
+                let out = core::slice::from_raw_parts_mut(out_p, t_len * out_stride);
+                q_simd::matmul_q8_batch_rows(q, scales, r0, r1, cols, block, t_len, xq, xs, xq_stride, out, out_stride);
+            }
+            crate::mt::JOB_Q4_ARGMAX => {
+                let data = core::slice::from_raw_parts(w_data as *const u8, rows * bpr * 16);
+                let scales = core::slice::from_raw_parts(w_scales as *const f32, rows * bpr);
+                let xq = core::slice::from_raw_parts(xq_p, cols);
+                let xs = core::slice::from_raw_parts(xs_p, bpr);
+                let xb = core::slice::from_raw_parts(xb_p, bpr);
+                let (bid, bv) = q_simd::argmax_q4_0_preq_rows(data, scales, r0, r1, cols, xq, xs, xb);
+                t.argmax_id[tid].store(bid, Ordering::Relaxed);
+                t.argmax_val[tid].store(bv.to_bits(), Ordering::Relaxed);
+            }
+            crate::mt::JOB_Q8_ARGMAX => {
+                let block = t.block.load(Ordering::Relaxed);
+                let sb_per_row = cols / block;
+                let q = core::slice::from_raw_parts(w_data as *const i8, rows * cols);
+                let scales = core::slice::from_raw_parts(w_scales as *const f32, rows * sb_per_row);
+                let xq = core::slice::from_raw_parts(xq_p, cols);
+                let xs = core::slice::from_raw_parts(xs_p, bpr);
+                let (bid, bv) = q_simd::argmax_q8_preq_rows(q, scales, r0, r1, cols, block, xq, xs);
+                t.argmax_id[tid].store(bid, Ordering::Relaxed);
+                t.argmax_val[tid].store(bv.to_bits(), Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+fn mt_dispatch_matvec_q4(
+    nw: u32,
+    data: &[u8],
+    scales: &[f32],
+    rows: usize,
+    cols: usize,
+    xq: &[i8],
+    xs: &[f32],
+    xb: &[f32],
+    out: &mut [f32],
+) {
+    use core::sync::atomic::Ordering;
+    let t = &crate::mt::TASK;
+    t.kind.store(crate::mt::JOB_Q4_MATVEC, Ordering::Relaxed);
+    t.rows.store(rows, Ordering::Relaxed);
+    t.cols.store(cols, Ordering::Relaxed);
+    t.w_data.store(data.as_ptr() as usize, Ordering::Relaxed);
+    t.w_scales.store(scales.as_ptr() as usize, Ordering::Relaxed);
+    t.xq.store(xq.as_ptr() as usize, Ordering::Relaxed);
+    t.xs.store(xs.as_ptr() as usize, Ordering::Relaxed);
+    t.xb.store(xb.as_ptr() as usize, Ordering::Relaxed);
+    t.out.store(out.as_mut_ptr() as usize, Ordering::Relaxed);
+    crate::mt::dispatch_and_wait(nw);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+fn mt_dispatch_matvec_q8(
+    nw: u32,
+    q: &[i8],
+    scales: &[f32],
+    rows: usize,
+    cols: usize,
+    block: usize,
+    xq: &[i8],
+    xs: &[f32],
+    out: &mut [f32],
+) {
+    use core::sync::atomic::Ordering;
+    let t = &crate::mt::TASK;
+    t.kind.store(crate::mt::JOB_Q8_MATVEC, Ordering::Relaxed);
+    t.rows.store(rows, Ordering::Relaxed);
+    t.cols.store(cols, Ordering::Relaxed);
+    t.block.store(block, Ordering::Relaxed);
+    t.w_data.store(q.as_ptr() as usize, Ordering::Relaxed);
+    t.w_scales.store(scales.as_ptr() as usize, Ordering::Relaxed);
+    t.xq.store(xq.as_ptr() as usize, Ordering::Relaxed);
+    t.xs.store(xs.as_ptr() as usize, Ordering::Relaxed);
+    t.out.store(out.as_mut_ptr() as usize, Ordering::Relaxed);
+    crate::mt::dispatch_and_wait(nw);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+#[allow(clippy::too_many_arguments)]
+fn mt_dispatch_batch_q4(
+    nw: u32,
+    data: &[u8],
+    scales: &[f32],
+    rows: usize,
+    cols: usize,
+    t_len: usize,
+    xq: &[i8],
+    xs: &[f32],
+    xb: &[f32],
+    xq_stride: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    use core::sync::atomic::Ordering;
+    let t = &crate::mt::TASK;
+    t.kind.store(crate::mt::JOB_Q4_BATCH, Ordering::Relaxed);
+    t.rows.store(rows, Ordering::Relaxed);
+    t.cols.store(cols, Ordering::Relaxed);
+    t.t_len.store(t_len, Ordering::Relaxed);
+    t.stride.store(xq_stride, Ordering::Relaxed);
+    t.out_stride.store(out_stride, Ordering::Relaxed);
+    t.w_data.store(data.as_ptr() as usize, Ordering::Relaxed);
+    t.w_scales.store(scales.as_ptr() as usize, Ordering::Relaxed);
+    t.xq.store(xq.as_ptr() as usize, Ordering::Relaxed);
+    t.xs.store(xs.as_ptr() as usize, Ordering::Relaxed);
+    t.xb.store(xb.as_ptr() as usize, Ordering::Relaxed);
+    t.out.store(out.as_mut_ptr() as usize, Ordering::Relaxed);
+    crate::mt::dispatch_and_wait(nw);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+#[allow(clippy::too_many_arguments)]
+fn mt_dispatch_batch_q8(
+    nw: u32,
+    q: &[i8],
+    scales: &[f32],
+    rows: usize,
+    cols: usize,
+    block: usize,
+    t_len: usize,
+    xq: &[i8],
+    xs: &[f32],
+    xq_stride: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    use core::sync::atomic::Ordering;
+    let t = &crate::mt::TASK;
+    t.kind.store(crate::mt::JOB_Q8_BATCH, Ordering::Relaxed);
+    t.rows.store(rows, Ordering::Relaxed);
+    t.cols.store(cols, Ordering::Relaxed);
+    t.block.store(block, Ordering::Relaxed);
+    t.t_len.store(t_len, Ordering::Relaxed);
+    t.stride.store(xq_stride, Ordering::Relaxed);
+    t.out_stride.store(out_stride, Ordering::Relaxed);
+    t.w_data.store(q.as_ptr() as usize, Ordering::Relaxed);
+    t.w_scales.store(scales.as_ptr() as usize, Ordering::Relaxed);
+    t.xq.store(xq.as_ptr() as usize, Ordering::Relaxed);
+    t.xs.store(xs.as_ptr() as usize, Ordering::Relaxed);
+    t.out.store(out.as_mut_ptr() as usize, Ordering::Relaxed);
+    crate::mt::dispatch_and_wait(nw);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+fn mt_dispatch_argmax_q4(
+    nw: u32,
+    data: &[u8],
+    scales: &[f32],
+    rows: usize,
+    cols: usize,
+    xq: &[i8],
+    xs: &[f32],
+    xb: &[f32],
+) -> (u32, f32) {
+    use core::sync::atomic::Ordering;
+    let t = &crate::mt::TASK;
+    t.kind.store(crate::mt::JOB_Q4_ARGMAX, Ordering::Relaxed);
+    t.rows.store(rows, Ordering::Relaxed);
+    t.cols.store(cols, Ordering::Relaxed);
+    t.w_data.store(data.as_ptr() as usize, Ordering::Relaxed);
+    t.w_scales.store(scales.as_ptr() as usize, Ordering::Relaxed);
+    t.xq.store(xq.as_ptr() as usize, Ordering::Relaxed);
+    t.xs.store(xs.as_ptr() as usize, Ordering::Relaxed);
+    t.xb.store(xb.as_ptr() as usize, Ordering::Relaxed);
+    crate::mt::dispatch_and_wait(nw);
+    let mut best_id = 0u32;
+    let mut best_v = f32::NEG_INFINITY;
+    for i in 0..=(nw as usize) {
+        let v = f32::from_bits(t.argmax_val[i].load(Ordering::Relaxed));
+        if v > best_v {
+            best_v = v;
+            best_id = t.argmax_id[i].load(Ordering::Relaxed);
+        }
+    }
+    (best_id, best_v)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+fn mt_dispatch_argmax_q8(
+    nw: u32,
+    q: &[i8],
+    scales: &[f32],
+    rows: usize,
+    cols: usize,
+    block: usize,
+    xq: &[i8],
+    xs: &[f32],
+) -> (u32, f32) {
+    use core::sync::atomic::Ordering;
+    let t = &crate::mt::TASK;
+    t.kind.store(crate::mt::JOB_Q8_ARGMAX, Ordering::Relaxed);
+    t.rows.store(rows, Ordering::Relaxed);
+    t.cols.store(cols, Ordering::Relaxed);
+    t.block.store(block, Ordering::Relaxed);
+    t.w_data.store(q.as_ptr() as usize, Ordering::Relaxed);
+    t.w_scales.store(scales.as_ptr() as usize, Ordering::Relaxed);
+    t.xq.store(xq.as_ptr() as usize, Ordering::Relaxed);
+    t.xs.store(xs.as_ptr() as usize, Ordering::Relaxed);
+    crate::mt::dispatch_and_wait(nw);
+    let mut best_id = 0u32;
+    let mut best_v = f32::NEG_INFINITY;
+    for i in 0..=(nw as usize) {
+        let v = f32::from_bits(t.argmax_val[i].load(Ordering::Relaxed));
+        if v > best_v {
+            best_v = v;
+            best_id = t.argmax_id[i].load(Ordering::Relaxed);
+        }
+    }
+    (best_id, best_v)
 }

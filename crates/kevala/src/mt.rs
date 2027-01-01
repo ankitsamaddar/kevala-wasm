@@ -1,0 +1,182 @@
+//! Lock-free atomic row-range thread pool for shared-memory WebAssembly (`+atomics`).
+//!
+//! Designed to pair with `js/thread.js`, which instantiates the shared `WebAssembly.Module`
+//! on shared `WebAssembly.Memory`, assigns each worker a private `--stack_pointer`, and
+//! calls `worker_loop()`.
+//!
+//! - When `num_workers == 0` (the default) or `cfg!(not(all(target_arch = "wasm32", target_feature = "atomics")))`,
+//!   every dispatch helper runs directly on the calling thread with zero atomic overhead.
+//! - On worker threads, idle waiting uses `memory.atomic.wait32` (zero CPU burn).
+//! - On the main thread (tid 0), completion waiting uses a short spin loop so it never calls
+//!   `memory.atomic.wait32` on a browser UI thread (where `Atomics.wait` is forbidden).
+
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+pub const MAX_THREADS: usize = 16;
+
+pub const JOB_IDLE: u32 = 0;
+pub const JOB_Q4_MATVEC: u32 = 1;
+pub const JOB_Q8_MATVEC: u32 = 2;
+pub const JOB_Q4_BATCH: u32 = 3;
+pub const JOB_Q8_BATCH: u32 = 4;
+pub const JOB_Q4_ARGMAX: u32 = 5;
+pub const JOB_Q8_ARGMAX: u32 = 6;
+
+#[repr(C, align(64))]
+pub struct Task {
+    pub epoch: AtomicU32,
+    pub done: AtomicU32,
+    pub num_workers: AtomicU32,
+    pub worker_next_id: AtomicU32,
+    pub workers_parked: AtomicU32,
+    pub shutdown: AtomicU32,
+    pub kind: AtomicU32,
+    pub _pad: AtomicU32,
+    pub rows: AtomicUsize,
+    pub cols: AtomicUsize,
+    pub block: AtomicUsize,
+    pub t_len: AtomicUsize,
+    pub stride: AtomicUsize,
+    pub out_stride: AtomicUsize,
+    pub w_data: AtomicUsize,
+    pub w_scales: AtomicUsize,
+    pub xq: AtomicUsize,
+    pub xs: AtomicUsize,
+    pub xb: AtomicUsize,
+    pub out: AtomicUsize,
+    pub argmax_id: [AtomicU32; MAX_THREADS],
+    pub argmax_val: [AtomicU32; MAX_THREADS],
+}
+
+impl Task {
+    const fn new() -> Self {
+        const Z32: AtomicU32 = AtomicU32::new(0);
+        const ZUS: AtomicUsize = AtomicUsize::new(0);
+        Self {
+            epoch: Z32,
+            done: Z32,
+            num_workers: Z32,
+            worker_next_id: AtomicU32::new(1),
+            workers_parked: Z32,
+            shutdown: Z32,
+            kind: Z32,
+            _pad: Z32,
+            rows: ZUS,
+            cols: ZUS,
+            block: ZUS,
+            t_len: ZUS,
+            stride: ZUS,
+            out_stride: ZUS,
+            w_data: ZUS,
+            w_scales: ZUS,
+            xq: ZUS,
+            xs: ZUS,
+            xb: ZUS,
+            out: ZUS,
+            argmax_id: [Z32; MAX_THREADS],
+            argmax_val: [Z32; MAX_THREADS],
+        }
+    }
+}
+
+pub static TASK: Task = Task::new();
+
+/// Computes an aligned `[start..end)` row partition for thread `tid` out of `n_total`.
+#[inline]
+pub fn row_range(rows: usize, tid: usize, n_total: usize) -> (usize, usize) {
+    if n_total <= 1 || rows == 0 {
+        return if tid == 0 { (0, rows) } else { (0, 0) };
+    }
+    let blocks = (rows + 3) / 4;
+    let per = (blocks + n_total - 1) / n_total;
+    let start = (tid * per * 4).min(rows);
+    let end = (((tid + 1) * per) * 4).min(rows);
+    (start, end)
+}
+
+#[inline]
+pub fn active_workers() -> u32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    {
+        let n = TASK.num_workers.load(Ordering::Relaxed);
+        let parked = TASK.workers_parked.load(Ordering::Acquire);
+        n.min(parked).min((MAX_THREADS - 1) as u32)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    {
+        0
+    }
+}
+
+pub fn set_workers(n: u32) {
+    TASK.shutdown.store(0, Ordering::Release);
+    TASK.num_workers.store(n.min((MAX_THREADS - 1) as u32), Ordering::Release);
+}
+
+pub fn worker_count() -> u32 {
+    TASK.workers_parked.load(Ordering::Acquire)
+}
+
+pub fn shutdown() {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    unsafe {
+        TASK.shutdown.store(1, Ordering::Release);
+        TASK.epoch.fetch_add(1, Ordering::Release);
+        core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    {
+        TASK.shutdown.store(1, Ordering::Release);
+    }
+}
+
+/// Entry point called by helper Workers in `js/thread.js`.
+pub fn worker_loop() {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    unsafe {
+        let tid = TASK.worker_next_id.fetch_add(1, Ordering::AcqRel) as usize;
+        if tid == 0 || tid >= MAX_THREADS {
+            return;
+        }
+        let mut seen = TASK.epoch.load(Ordering::Acquire);
+        TASK.workers_parked.fetch_add(1, Ordering::Release);
+        loop {
+            if TASK.shutdown.load(Ordering::Acquire) != 0 {
+                TASK.workers_parked.fetch_sub(1, Ordering::Release);
+                return;
+            }
+            let cur = TASK.epoch.load(Ordering::Acquire);
+            if cur == seen {
+                core::arch::wasm32::memory_atomic_wait32(TASK.epoch.as_ptr() as *mut i32, seen as i32, -1);
+                continue;
+            }
+            seen = cur;
+            if TASK.shutdown.load(Ordering::Acquire) != 0 {
+                TASK.workers_parked.fetch_sub(1, Ordering::Release);
+                return;
+            }
+            let n_workers = TASK.num_workers.load(Ordering::Relaxed).min((MAX_THREADS - 1) as u32);
+            let n_total = (n_workers as usize) + 1;
+            if tid < n_total {
+                crate::gemma3::mt_exec_job(tid, n_total);
+                TASK.done.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// Publishes the currently staged `TASK` fields and runs chunk 0 on the main thread
+/// while waiting for all active workers to finish.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub fn dispatch_and_wait(n_workers: u32) {
+    let n_total = (n_workers as usize) + 1;
+    TASK.done.store(0, Ordering::Relaxed);
+    TASK.epoch.fetch_add(1, Ordering::Release);
+    unsafe {
+        core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
+    }
+    crate::gemma3::mt_exec_job(0, n_total);
+    while TASK.done.load(Ordering::Acquire) < n_workers {
+        core::hint::spin_loop();
+    }
+}
