@@ -260,6 +260,26 @@ unsafe fn dot4(a: *const f32, w: *const f32, k: usize) -> f32 {
 /// out[t][n] = sum_k x[t][k] * w[n][k] (+ bias[n]) for t rows. `k % 4 == 0`, and q8 blocks are
 /// multiples of 16. `panel` is scratch, grown as needed.
 pub fn linear(x: &[f32], t: usize, m: Mat, bias: Option<&[f32]>, out: &mut [f32], panel: &mut Vec<f32>) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    if let Mat::Q8 { n, k, block, q, scales } = m {
+        let nw = crate::mt::active_workers();
+        if nw > 0 && n >= 64 && t >= 1 && k % 4 == 0 {
+            use core::sync::atomic::Ordering;
+            let tk = &crate::mt::TASK;
+            tk.kind.store(crate::mt::JOB_KERNELS_Q8, Ordering::Relaxed);
+            tk.rows.store(n, Ordering::Relaxed);
+            tk.cols.store(k, Ordering::Relaxed);
+            tk.block.store(block, Ordering::Relaxed);
+            tk.t_len.store(t, Ordering::Relaxed);
+            tk.w_data.store(q.as_ptr() as usize, Ordering::Relaxed);
+            tk.w_scales.store(scales.as_ptr() as usize, Ordering::Relaxed);
+            tk.xq.store(x.as_ptr() as usize, Ordering::Relaxed);
+            tk.xb.store(bias.map_or(0, |b| b.as_ptr() as usize), Ordering::Relaxed);
+            tk.out.store(out.as_mut_ptr() as usize, Ordering::Relaxed);
+            crate::mt::dispatch_kernels_q8_and_wait(nw, panel);
+            return;
+        }
+    }
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     if t >= 2 && m.n() >= NR && m.k() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
         unsafe { linear_avx2(x, t, m, bias, out, panel) };
@@ -980,6 +1000,75 @@ mod avx512_dispatch_tests {
         assert!(!avx512_cpu_matches(intel, measured));
         for signature in [0x00a6_0f12, 0x00b0_0f20, 0x00b4_0f41, 0x00b4_0f50, 0x00c4_0f40, 0x0004_0640] {
             assert!(!avx512_cpu_matches(amd, signature), "signature {signature:08x}");
+        }
+    }
+}
+
+/// Executes a disjoint column slice `[n0_start..n0_end)` of `Mat::Q8` `kernels::linear`.
+#[allow(unused_variables)]
+pub fn mt_exec_q8(tid: usize, n_total: usize, panel: &mut Vec<f32>) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    unsafe {
+        use core::sync::atomic::Ordering;
+        let tk = &crate::mt::TASK;
+        let n = tk.rows.load(Ordering::Relaxed);
+        let (n_start, n_end) = crate::mt::row_range(n, tid, n_total);
+        if n_start >= n_end {
+            return;
+        }
+        let k = tk.cols.load(Ordering::Relaxed);
+        let block = tk.block.load(Ordering::Relaxed);
+        let t = tk.t_len.load(Ordering::Relaxed);
+        let q = core::slice::from_raw_parts(tk.w_data.load(Ordering::Relaxed) as *const i8, n * k);
+        let scales = core::slice::from_raw_parts(tk.w_scales.load(Ordering::Relaxed) as *const f32, n * (k / block));
+        let x = core::slice::from_raw_parts(tk.xq.load(Ordering::Relaxed) as *const f32, t * k);
+        let bias_ptr = tk.xb.load(Ordering::Relaxed) as *const f32;
+        let bias = if bias_ptr.is_null() { None } else { Some(core::slice::from_raw_parts(bias_ptr, n)) };
+        let out = core::slice::from_raw_parts_mut(tk.out.load(Ordering::Relaxed) as *mut f32, t * n);
+        let tb = ((1024 * 1024) / (k * 4)).clamp(8, 512) & !1;
+        if panel.len() < NR * k {
+            panel.resize(NR * k, 0.0);
+        }
+        let mut t0 = 0;
+        while t0 < t {
+            let t1 = (t0 + tb).min(t);
+            let mut n0 = n_start;
+            while n0 < n_end {
+                let rows = NR.min(n_end - n0);
+                dequant_panel(q, scales, k, block, n0, rows, panel);
+                let wp = panel.as_ptr();
+                let b = |j: usize| bias.map_or(0.0, |b| b[n0 + j]);
+                let mut r = t0;
+                if rows == NR && tile() == 1 {
+                    while r + 4 <= t1 {
+                        let o = micro_4x4(x.as_ptr().add(r * k), wp, k);
+                        for (i, row) in o.iter().enumerate() {
+                            for j in 0..NR {
+                                out[(r + i) * n + n0 + j] = row[j] + b(j);
+                            }
+                        }
+                        r += 4;
+                    }
+                }
+                if rows == NR {
+                    while r + 2 <= t1 {
+                        let (o0, o1) = micro_2x4(x.as_ptr().add(r * k), x.as_ptr().add((r + 1) * k), wp, k);
+                        for j in 0..NR {
+                            out[r * n + n0 + j] = o0[j] + b(j);
+                            out[(r + 1) * n + n0 + j] = o1[j] + b(j);
+                        }
+                        r += 2;
+                    }
+                }
+                while r < t1 {
+                    for j in 0..rows {
+                        out[r * n + n0 + j] = dot4(x.as_ptr().add(r * k), wp.add(j * k), k) + b(j);
+                    }
+                    r += 1;
+                }
+                n0 += NR;
+            }
+            t0 = t1;
         }
     }
 }

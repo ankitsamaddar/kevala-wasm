@@ -21,6 +21,7 @@ pub const JOB_Q4_BATCH: u32 = 3;
 pub const JOB_Q8_BATCH: u32 = 4;
 pub const JOB_Q4_ARGMAX: u32 = 5;
 pub const JOB_Q8_ARGMAX: u32 = 6;
+pub const JOB_KERNELS_Q8: u32 = 7;
 
 #[repr(C, align(64))]
 pub struct Task {
@@ -139,6 +140,7 @@ pub fn worker_loop() {
             return;
         }
         let mut seen = TASK.epoch.load(Ordering::Acquire);
+        let mut panel: Vec<f32> = Vec::new();
         TASK.workers_parked.fetch_add(1, Ordering::Release);
         loop {
             if TASK.shutdown.load(Ordering::Acquire) != 0 {
@@ -158,7 +160,11 @@ pub fn worker_loop() {
             let n_workers = TASK.num_workers.load(Ordering::Relaxed).min((MAX_THREADS - 1) as u32);
             let n_total = (n_workers as usize) + 1;
             if tid < n_total {
-                crate::gemma3::mt_exec_job(tid, n_total);
+                if TASK.kind.load(Ordering::Relaxed) == JOB_KERNELS_Q8 {
+                    crate::kernels::mt_exec_q8(tid, n_total, &mut panel);
+                } else {
+                    crate::gemma3::mt_exec_job(tid, n_total);
+                }
                 TASK.done.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -178,5 +184,73 @@ pub fn dispatch_and_wait(n_workers: u32) {
     crate::gemma3::mt_exec_job(0, n_total);
     while TASK.done.load(Ordering::Acquire) < n_workers {
         core::hint::spin_loop();
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub fn dispatch_kernels_q8_and_wait(n_workers: u32, panel: &mut Vec<f32>) {
+    let n_total = (n_workers as usize) + 1;
+    TASK.done.store(0, Ordering::Relaxed);
+    TASK.epoch.fetch_add(1, Ordering::Release);
+    unsafe {
+        core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
+    }
+    crate::kernels::mt_exec_q8(0, n_total, panel);
+    while TASK.done.load(Ordering::Acquire) < n_workers {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_range_covers_all_rows_disjoint_and_aligned() {
+        for &rows in &[0usize, 1, 3, 4, 5, 7, 8, 63, 64, 65, 640, 2048, 262144] {
+            for &nt in &[1usize, 2, 3, 4, 8, 16] {
+                let mut covered = 0usize;
+                let mut prev_end = 0usize;
+                for tid in 0..nt {
+                    let (s, e) = row_range(rows, tid, nt);
+                    assert!(s <= e, "rows={rows} nt={nt} tid={tid}: {s} > {e}");
+                    assert!(e <= rows, "rows={rows} nt={nt} tid={tid}: {e} > {rows}");
+                    assert_eq!(s, prev_end, "gap/overlap rows={rows} nt={nt} tid={tid}");
+                    if e < rows {
+                        assert_eq!((e - s) % 4, 0, "unaligned chunk rows={rows} nt={nt} tid={tid}: {s}..{e}");
+                    }
+                    covered += e - s;
+                    prev_end = e;
+                }
+                assert_eq!(covered, rows, "rows={rows} nt={nt}");
+            }
+        }
+    }
+
+    #[test]
+    fn set_workers_clamps_to_max_threads() {
+        set_workers(0);
+        assert_eq!(TASK.num_workers.load(Ordering::Relaxed), 0);
+        set_workers(3);
+        assert_eq!(TASK.num_workers.load(Ordering::Relaxed), 3);
+        set_workers(999);
+        assert_eq!(TASK.num_workers.load(Ordering::Relaxed), (MAX_THREADS - 1) as u32);
+        set_workers(0);
+    }
+
+    #[test]
+    fn shutdown_sets_flag_and_set_workers_clears_it() {
+        shutdown();
+        assert_eq!(TASK.shutdown.load(Ordering::Acquire), 1);
+        set_workers(0);
+        assert_eq!(TASK.shutdown.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn active_workers_is_zero_on_non_atomic_host() {
+        set_workers(3);
+        assert_eq!(worker_count(), 0);
+        assert_eq!(active_workers(), 0);
+        set_workers(0);
     }
 }
