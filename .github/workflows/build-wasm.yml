@@ -180,6 +180,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if ! git diff --quiet CHANGELOG.md; then
+            git checkout -- CHANGELOG.md
             git fetch origin custom/offline-wasm
             git checkout -B custom/offline-wasm origin/custom/offline-wasm
             cp dist/CHANGELOG.md CHANGELOG.md
