@@ -819,6 +819,172 @@ mod q_simd {
         }
         (best_id, best_v)
     }
+
+    /// 4-token tiled Q4_0 matvec: reads each weight row block ONCE and computes 4 output columns.
+    pub fn matvec4_q4_0_preq(
+        data: &[u8],
+        scales: &[f32],
+        rows: usize,
+        cols: usize,
+        xq: [&[i8]; 4],
+        xs: [&[f32]; 4],
+        xb: [&[f32]; 4],
+        out: [&mut [f32]; 4],
+    ) {
+        let bpr = cols / 32;
+        let stride_d = bpr * 16;
+        let [out0, out1, out2, out3] = out;
+        unsafe {
+            let w_data = data.as_ptr();
+            let w_scales = scales.as_ptr();
+            let xq0 = xq[0].as_ptr();
+            let xq1 = xq[1].as_ptr();
+            let xq2 = xq[2].as_ptr();
+            let xq3 = xq[3].as_ptr();
+            let mask_lo = u8x16_splat(0x0f);
+            #[cfg(target_feature = "relaxed-simd")]
+            let zero = i32x4_splat(0);
+
+            for r in 0..rows {
+                let rb = w_data.add(r * stride_d);
+                let rs = w_scales.add(r * bpr);
+                let mut a0 = f32x4_splat(0.0);
+                let mut a1 = f32x4_splat(0.0);
+                let mut a2 = f32x4_splat(0.0);
+                let mut a3 = f32x4_splat(0.0);
+                let mut m0 = 0.0f32;
+                let mut m1 = 0.0f32;
+                let mut m2 = 0.0f32;
+                let mut m3 = 0.0f32;
+
+                for b in 0..bpr {
+                    let v = v128_load(rb.add(b * 16) as *const v128);
+                    let qlo = v128_and(v, mask_lo);
+                    let qhi = v128_and(u16x8_shr(v, 4), mask_lo);
+                    let ws = *rs.add(b);
+                    let off = b * 32;
+
+                    #[cfg(not(target_feature = "relaxed-simd"))]
+                    let (ql_l, ql_h, qh_l, qh_h) = (
+                        i16x8_extend_low_u8x16(qlo),
+                        i16x8_extend_high_u8x16(qlo),
+                        i16x8_extend_low_u8x16(qhi),
+                        i16x8_extend_high_u8x16(qhi),
+                    );
+
+                    macro_rules! acc_tok {
+                        ($xqp:expr, $xs:expr, $xb:expr, $a:expr, $m:expr) => {{
+                            let xv0 = v128_load($xqp.add(off) as *const v128);
+                            let xv1 = v128_load($xqp.add(off + 16) as *const v128);
+                            let s = ws * $xs[b];
+                            #[cfg(target_feature = "relaxed-simd")]
+                            {
+                                let sum_i = i32x4_relaxed_dot_i8x16_i7x16_add(
+                                    xv1,
+                                    qhi,
+                                    i32x4_relaxed_dot_i8x16_i7x16_add(xv0, qlo, zero),
+                                );
+                                $a = f32x4_relaxed_madd(f32x4_convert_i32x4(sum_i), f32x4_splat(s), $a);
+                            }
+                            #[cfg(not(target_feature = "relaxed-simd"))]
+                            {
+                                let d0 = i32x4_dot_i16x8(ql_l, i16x8_extend_low_i8x16(xv0));
+                                let d1 = i32x4_dot_i16x8(ql_h, i16x8_extend_high_i8x16(xv0));
+                                let d2 = i32x4_dot_i16x8(qh_l, i16x8_extend_low_i8x16(xv1));
+                                let d3 = i32x4_dot_i16x8(qh_h, i16x8_extend_high_i8x16(xv1));
+                                let sum_i = i32x4_add(i32x4_add(d0, d1), i32x4_add(d2, d3));
+                                $a = f32x4_add($a, f32x4_mul(f32x4_convert_i32x4(sum_i), f32x4_splat(s)));
+                            }
+                            $m += $xb[b] * s;
+                        }};
+                    }
+                    acc_tok!(xq0, xs[0], xb[0], a0, m0);
+                    acc_tok!(xq1, xs[1], xb[1], a1, m1);
+                    acc_tok!(xq2, xs[2], xb[2], a2, m2);
+                    acc_tok!(xq3, xs[3], xb[3], a3, m3);
+                }
+                *out0.as_mut_ptr().add(r) = hsum_f32x4(a0) - 8.0 * m0;
+                *out1.as_mut_ptr().add(r) = hsum_f32x4(a1) - 8.0 * m1;
+                *out2.as_mut_ptr().add(r) = hsum_f32x4(a2) - 8.0 * m2;
+                *out3.as_mut_ptr().add(r) = hsum_f32x4(a3) - 8.0 * m3;
+            }
+        }
+    }
+
+    /// 4-token tiled Q8 matvec: reads each weight row block ONCE and computes 4 output columns.
+    pub fn matvec4_q8_preq(
+        q: &[i8],
+        scales: &[f32],
+        rows: usize,
+        cols: usize,
+        block: usize,
+        xq: [&[i8]; 4],
+        xs: [&[f32]; 4],
+        out: [&mut [f32]; 4],
+    ) {
+        let bpr = cols / 32;
+        let sb_per_row = cols / block;
+        let blk32 = block / 32;
+        let [out0, out1, out2, out3] = out;
+        unsafe {
+            let w_data = q.as_ptr();
+            let w_scales = scales.as_ptr();
+            let xq0 = xq[0].as_ptr();
+            let xq1 = xq[1].as_ptr();
+            let xq2 = xq[2].as_ptr();
+            let xq3 = xq[3].as_ptr();
+
+            for r in 0..rows {
+                let rb = w_data.add(r * cols);
+                let rs = w_scales.add(r * sb_per_row);
+                let mut a0 = f32x4_splat(0.0);
+                let mut a1 = f32x4_splat(0.0);
+                let mut a2 = f32x4_splat(0.0);
+                let mut a3 = f32x4_splat(0.0);
+
+                for b in 0..bpr {
+                    let off = b * 32;
+                    let w0 = v128_load(rb.add(off) as *const v128);
+                    let w1 = v128_load(rb.add(off + 16) as *const v128);
+                    let ws = *rs.add(b / blk32);
+                    let (w0_l, w0_h, w1_l, w1_h) = (
+                        i16x8_extend_low_i8x16(w0),
+                        i16x8_extend_high_i8x16(w0),
+                        i16x8_extend_low_i8x16(w1),
+                        i16x8_extend_high_i8x16(w1),
+                    );
+                    macro_rules! acc_tok_q8 {
+                        ($xqp:expr, $xs:expr, $a:expr) => {{
+                            let xv0 = v128_load($xqp.add(off) as *const v128);
+                            let xv1 = v128_load($xqp.add(off + 16) as *const v128);
+                            let d0 = i32x4_dot_i16x8(w0_l, i16x8_extend_low_i8x16(xv0));
+                            let d1 = i32x4_dot_i16x8(w0_h, i16x8_extend_high_i8x16(xv0));
+                            let d2 = i32x4_dot_i16x8(w1_l, i16x8_extend_low_i8x16(xv1));
+                            let d3 = i32x4_dot_i16x8(w1_h, i16x8_extend_high_i8x16(xv1));
+                            let sum_i = i32x4_add(i32x4_add(d0, d1), i32x4_add(d2, d3));
+                            let s = ws * $xs[b];
+                            #[cfg(target_feature = "relaxed-simd")]
+                            {
+                                $a = f32x4_relaxed_madd(f32x4_convert_i32x4(sum_i), f32x4_splat(s), $a);
+                            }
+                            #[cfg(not(target_feature = "relaxed-simd"))]
+                            {
+                                $a = f32x4_add($a, f32x4_mul(f32x4_convert_i32x4(sum_i), f32x4_splat(s)));
+                            }
+                        }};
+                    }
+                    acc_tok_q8!(xq0, xs[0], a0);
+                    acc_tok_q8!(xq1, xs[1], a1);
+                    acc_tok_q8!(xq2, xs[2], a2);
+                    acc_tok_q8!(xq3, xs[3], a3);
+                }
+                *out0.as_mut_ptr().add(r) = hsum_f32x4(a0);
+                *out1.as_mut_ptr().add(r) = hsum_f32x4(a1);
+                *out2.as_mut_ptr().add(r) = hsum_f32x4(a2);
+                *out3.as_mut_ptr().add(r) = hsum_f32x4(a3);
+            }
+        }
+    }
 }
 
 fn matvec_preq(
@@ -876,6 +1042,65 @@ fn matvec_preq(
                 store.row(t, r, &mut row_buf);
                 out[r] = dot_f32_slice(&row_buf, x);
             }
+        }
+    }
+}
+
+fn matvec4_preq(
+    store: &Store,
+    t: &TensorInfo,
+    x: [&[f32]; 4],
+    xq: [&[i8]; 4],
+    xs: [&[f32]; 4],
+    xb: [&[f32]; 4],
+    out: [&mut [f32]; 4],
+) {
+    let rows = t.rows();
+    let cols = t.cols();
+    match t.dtype {
+        DType::Q4_0 => {
+            let (data, scales, _, _, _) = store.q4_0_view(t);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                let _ = x;
+                q_simd::matvec4_q4_0_preq(data, scales, rows, cols, xq, xs, xb, out);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let _ = (xq, xs, xb);
+                let [o0, o1, o2, o3] = out;
+                for r in 0..rows {
+                    o0[r] = dot_q4_0_row(data, scales, r, cols, x[0]);
+                    o1[r] = dot_q4_0_row(data, scales, r, cols, x[1]);
+                    o2[r] = dot_q4_0_row(data, scales, r, cols, x[2]);
+                    o3[r] = dot_q4_0_row(data, scales, r, cols, x[3]);
+                }
+            }
+        }
+        DType::Q8 => {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if t.block % 32 == 0 {
+                if let crate::kernels::Mat::Q8 { q, scales, block, .. } = store.mat(t) {
+                    let _ = (x, xb);
+                    q_simd::matvec4_q8_preq(q, scales, rows, cols, block, xq, xs, out);
+                    return;
+                }
+            }
+            let _ = (xq, xs, xb);
+            let [o0, o1, o2, o3] = out;
+            for r in 0..rows {
+                o0[r] = dot_q8_row(store, t, r, x[0]);
+                o1[r] = dot_q8_row(store, t, r, x[1]);
+                o2[r] = dot_q8_row(store, t, r, x[2]);
+                o3[r] = dot_q8_row(store, t, r, x[3]);
+            }
+        }
+        _ => {
+            let [o0, o1, o2, o3] = out;
+            matvec_preq(store, t, x[0], xq[0], xs[0], xb[0], o0);
+            matvec_preq(store, t, x[1], xq[1], xs[1], xb[1], o1);
+            matvec_preq(store, t, x[2], xq[2], xs[2], xb[2], o2);
+            matvec_preq(store, t, x[3], xq[3], xs[3], xb[3], o3);
         }
     }
 }
@@ -1260,14 +1485,204 @@ impl Gemma3Engine {
         scores
     }
 
+    /// Prefills prompt token IDs using 4-token tiled matvec (1 weight load per 4 tokens).
+    /// Leaves `self.scratch.out` holding the final normalized hidden state of the last token.
+    pub fn prefill_batch4(&mut self, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        let h = self.cfg.hidden_size;
+        let inter = self.cfg.intermediate_size;
+        let n_qh = self.cfg.num_attention_heads;
+        let n_kh = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let q_dim = n_qh * hd;
+        let kv_dim = n_kh * hd;
+        let gqa = n_qh / n_kh;
+        let attn_scale = 1.0f32 / self.cfg.query_pre_attn_scalar.sqrt();
+        let eps = self.cfg.rms_norm_eps;
+        let emb_scale = (h as f32).sqrt();
+        let bpr_h = h / 32;
+        let bpr_q = q_dim / 32;
+        let bpr_inter = inter / 32;
+        let max_bpr = bpr_h.max(bpr_inter).max(bpr_q);
+
+        let n_chunks = ids.len() / 4;
+        if n_chunks > 0 {
+            let mut x4 = [vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h]];
+            let mut n4 = [vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h]];
+            let mut q4 = [vec![0.0f32; q_dim], vec![0.0f32; q_dim], vec![0.0f32; q_dim], vec![0.0f32; q_dim]];
+            let mut k4 = [vec![0.0f32; kv_dim], vec![0.0f32; kv_dim], vec![0.0f32; kv_dim], vec![0.0f32; kv_dim]];
+            let mut v4 = [vec![0.0f32; kv_dim], vec![0.0f32; kv_dim], vec![0.0f32; kv_dim], vec![0.0f32; kv_dim]];
+            let mut ao4 = [vec![0.0f32; q_dim], vec![0.0f32; q_dim], vec![0.0f32; q_dim], vec![0.0f32; q_dim]];
+            let mut p4 = [vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h]];
+            let mut g4 = [vec![0.0f32; inter], vec![0.0f32; inter], vec![0.0f32; inter], vec![0.0f32; inter]];
+            let mut u4 = [vec![0.0f32; inter], vec![0.0f32; inter], vec![0.0f32; inter], vec![0.0f32; inter]];
+            let mut xq4 = [vec![0i8; max_bpr * 32], vec![0i8; max_bpr * 32], vec![0i8; max_bpr * 32], vec![0i8; max_bpr * 32]];
+            let mut xs4 = [vec![0.0f32; max_bpr], vec![0.0f32; max_bpr], vec![0.0f32; max_bpr], vec![0.0f32; max_bpr]];
+            let mut xb4 = [vec![0.0f32; max_bpr], vec![0.0f32; max_bpr], vec![0.0f32; max_bpr], vec![0.0f32; max_bpr]];
+
+            let sc = &mut self.scratch;
+            for c in 0..n_chunks {
+                let base_pos = self.pos;
+                for i in 0..4 {
+                    embed_lookup(&self.store, &self.embed, ids[c * 4 + i] as usize, emb_scale, &mut x4[i]);
+                }
+                for l in 0..self.cfg.num_hidden_layers {
+                    let lw = &self.layers[l];
+                    let in_ln = self.store.f32s(&lw.input_ln);
+                    for i in 0..4 {
+                        rms_norm_gemma(&x4[i], in_ln, eps, &mut n4[i]);
+                        prepare_x(&n4[i], &mut xq4[i][..h], &mut xs4[i][..bpr_h], &mut xb4[i][..bpr_h]);
+                    }
+                    let nr = [n4[0].as_slice(), n4[1].as_slice(), n4[2].as_slice(), n4[3].as_slice()];
+                    let xqr = [&xq4[0][..h], &xq4[1][..h], &xq4[2][..h], &xq4[3][..h]];
+                    let xsr = [&xs4[0][..bpr_h], &xs4[1][..bpr_h], &xs4[2][..bpr_h], &xs4[3][..bpr_h]];
+                    let xbr = [&xb4[0][..bpr_h], &xb4[1][..bpr_h], &xb4[2][..bpr_h], &xb4[3][..bpr_h]];
+                    {
+                        let [a, b, c2, d] = &mut q4;
+                        matvec4_preq(&self.store, &lw.q_proj, nr, xqr, xsr, xbr, [a, b, c2, d]);
+                    }
+                    {
+                        let [a, b, c2, d] = &mut k4;
+                        matvec4_preq(&self.store, &lw.k_proj, nr, xqr, xsr, xbr, [a, b, c2, d]);
+                    }
+                    {
+                        let [a, b, c2, d] = &mut v4;
+                        matvec4_preq(&self.store, &lw.v_proj, nr, xqr, xsr, xbr, [a, b, c2, d]);
+                    }
+
+                    let qn = self.store.f32s(&lw.q_norm);
+                    let kn = self.store.f32s(&lw.k_norm);
+                    let freqs = if self.cfg.is_sliding[l] {
+                        &self.inv_freq_local
+                    } else {
+                        &self.inv_freq_global
+                    };
+
+                    for i in 0..4 {
+                        let pos = base_pos + i;
+                        for qh in 0..n_qh {
+                            let s = &mut q4[i][qh * hd..(qh + 1) * hd];
+                            rms_norm_gemma(s, qn, eps, &mut sc.tmp_hd);
+                            s.copy_from_slice(&sc.tmp_hd);
+                            apply_rope(s, hd, pos, freqs);
+                        }
+                        for kh in 0..n_kh {
+                            let s = &mut k4[i][kh * hd..(kh + 1) * hd];
+                            rms_norm_gemma(s, kn, eps, &mut sc.tmp_hd);
+                            s.copy_from_slice(&sc.tmp_hd);
+                            apply_rope(s, hd, pos, freqs);
+                        }
+                        self.k_cache[l].extend_from_slice(&k4[i]);
+                        self.v_cache[l].extend_from_slice(&v4[i]);
+
+                        let total_t = self.k_cache[l].len() / kv_dim;
+                        let start_t = if self.cfg.is_sliding[l] && total_t > self.cfg.sliding_window {
+                            total_t - self.cfg.sliding_window
+                        } else {
+                            0
+                        };
+                        ao4[i].fill(0.0);
+                        for qh in 0..n_qh {
+                            let kh = qh / gqa;
+                            let qs = &q4[i][qh * hd..(qh + 1) * hd];
+                            sc.scores.clear();
+                            let mut max_s = f32::NEG_INFINITY;
+                            for t in start_t..total_t {
+                                let ks = &self.k_cache[l][t * kv_dim + kh * hd..t * kv_dim + (kh + 1) * hd];
+                                let score = dot_f32_slice(qs, ks) * attn_scale;
+                                if score > max_s {
+                                    max_s = score;
+                                }
+                                sc.scores.push(score);
+                            }
+                            let mut sum_e = 0.0f32;
+                            for s in &mut sc.scores {
+                                *s = (*s - max_s).exp();
+                                sum_e += *s;
+                            }
+                            let inv_e = 1.0 / sum_e;
+                            let ao = &mut ao4[i][qh * hd..(qh + 1) * hd];
+                            for (idx, t) in (start_t..total_t).enumerate() {
+                                let p = sc.scores[idx] * inv_e;
+                                let vs = &self.v_cache[l][t * kv_dim + kh * hd..t * kv_dim + (kh + 1) * hd];
+                                axpy_f32_slice(ao, p, vs);
+                            }
+                        }
+                        prepare_x(&ao4[i], &mut xq4[i][..q_dim], &mut xs4[i][..bpr_q], &mut xb4[i][..bpr_q]);
+                    }
+                    {
+                        let aor = [ao4[0].as_slice(), ao4[1].as_slice(), ao4[2].as_slice(), ao4[3].as_slice()];
+                        let xqr = [&xq4[0][..q_dim], &xq4[1][..q_dim], &xq4[2][..q_dim], &xq4[3][..q_dim]];
+                        let xsr = [&xs4[0][..bpr_q], &xs4[1][..bpr_q], &xs4[2][..bpr_q], &xs4[3][..bpr_q]];
+                        let xbr = [&xb4[0][..bpr_q], &xb4[1][..bpr_q], &xb4[2][..bpr_q], &xb4[3][..bpr_q]];
+                        let [a, b, c2, d] = &mut p4;
+                        matvec4_preq(&self.store, &lw.o_proj, aor, xqr, xsr, xbr, [a, b, c2, d]);
+                    }
+                    let post_attn_ln = self.store.f32s(&lw.post_attn_ln);
+                    let pre_ff_ln = self.store.f32s(&lw.pre_ff_ln);
+                    for i in 0..4 {
+                        rms_norm_gemma(&p4[i], post_attn_ln, eps, &mut n4[i]);
+                        for j in 0..h {
+                            x4[i][j] += n4[i][j];
+                        }
+                        rms_norm_gemma(&x4[i], pre_ff_ln, eps, &mut n4[i]);
+                        prepare_x(&n4[i], &mut xq4[i][..h], &mut xs4[i][..bpr_h], &mut xb4[i][..bpr_h]);
+                    }
+                    {
+                        let nr = [n4[0].as_slice(), n4[1].as_slice(), n4[2].as_slice(), n4[3].as_slice()];
+                        let xqr = [&xq4[0][..h], &xq4[1][..h], &xq4[2][..h], &xq4[3][..h]];
+                        let xsr = [&xs4[0][..bpr_h], &xs4[1][..bpr_h], &xs4[2][..bpr_h], &xs4[3][..bpr_h]];
+                        let xbr = [&xb4[0][..bpr_h], &xb4[1][..bpr_h], &xb4[2][..bpr_h], &xb4[3][..bpr_h]];
+                        {
+                            let [a, b, c2, d] = &mut g4;
+                            matvec4_preq(&self.store, &lw.gate_proj, nr, xqr, xsr, xbr, [a, b, c2, d]);
+                        }
+                        {
+                            let [a, b, c2, d] = &mut u4;
+                            matvec4_preq(&self.store, &lw.up_proj, nr, xqr, xsr, xbr, [a, b, c2, d]);
+                        }
+                    }
+                    for i in 0..4 {
+                        for j in 0..inter {
+                            g4[i][j] = gelu_pytorch_tanh(g4[i][j]) * u4[i][j];
+                        }
+                        prepare_x(&g4[i], &mut xq4[i][..inter], &mut xs4[i][..bpr_inter], &mut xb4[i][..bpr_inter]);
+                    }
+                    {
+                        let gr = [g4[0].as_slice(), g4[1].as_slice(), g4[2].as_slice(), g4[3].as_slice()];
+                        let xqr = [&xq4[0][..inter], &xq4[1][..inter], &xq4[2][..inter], &xq4[3][..inter]];
+                        let xsr = [&xs4[0][..bpr_inter], &xs4[1][..bpr_inter], &xs4[2][..bpr_inter], &xs4[3][..bpr_inter]];
+                        let xbr = [&xb4[0][..bpr_inter], &xb4[1][..bpr_inter], &xb4[2][..bpr_inter], &xb4[3][..bpr_inter]];
+                        let [a, b, c2, d] = &mut p4;
+                        matvec4_preq(&self.store, &lw.down_proj, gr, xqr, xsr, xbr, [a, b, c2, d]);
+                    }
+                    let post_ff_ln = self.store.f32s(&lw.post_ff_ln);
+                    for i in 0..4 {
+                        rms_norm_gemma(&p4[i], post_ff_ln, eps, &mut n4[i]);
+                        for j in 0..h {
+                            x4[i][j] += n4[i][j];
+                        }
+                    }
+                }
+                self.pos += 4;
+            }
+            if n_chunks * 4 == ids.len() {
+                rms_norm_gemma(&x4[3], self.store.f32s(&self.final_norm), eps, &mut self.scratch.out);
+            }
+        }
+        for &id in &ids[n_chunks * 4..] {
+            let _ = self.step_hidden_ref(id);
+        }
+    }
+
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<(String, usize, usize), String> {
         self.reset_cache();
         let mut ids = vec![self.cfg.bos_token_id];
         ids.extend(self.tok.encode(prompt));
         let prompt_len = ids.len();
-        for &id in &ids {
-            let _ = self.step_hidden_ref(id);
-        }
+        self.prefill_batch4(&ids);
         let mut gen_ids = Vec::with_capacity(max_tokens);
         for _ in 0..max_tokens {
             let (next_id, _) = self.argmax_lm_head_scratch();
@@ -1302,9 +1717,7 @@ impl Model for Gemma3Engine {
             self.reset_cache();
             let mut ids = vec![self.cfg.bos_token_id];
             ids.extend(self.tok.encode(text));
-            for &id in &ids {
-                let _ = self.step_hidden_ref(id);
-            }
+            self.prefill_batch4(&ids);
             let (next_id, _) = self.argmax_lm_head_scratch();
             let next_ids = [next_id];
             let decoded = self.tok.decode(&next_ids)?;
