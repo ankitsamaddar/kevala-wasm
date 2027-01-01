@@ -2,6 +2,24 @@
 
 All notable changes to `kevala-wasm` are documented in this file.
 
+## v0.2.7-wasm (2027-01-01)
+
+### Features
+- feat(mt): wire atomic pool into Class 2 kernels::linear Mat::Q8 and add mt unit tests (`3fd87b0`, ankit)
+- feat(mt): atomic row-range parallel matvec/batch/argmax pool + worker_loop + relaxed-simd MT build (`077283d`, ankit)
+
+### Performance
+- perf(gemma3): register-tiled 4-wide batched matmul (no stack spill) + reusable BatchScratch (`7d8d337`, ankit)
+
+### Bug Fixes
+- fix(mt): gate stdarch_wasm_atomic_wait under cfg_attr(atomics) and enable -Zunstable-target-features (`262147a`, ankit)
+
+### Documentation
+- docs: update CHANGELOG.md for v0.2.6-wasm (`c97e81d`, github-actions[bot])
+- docs: update CHANGELOG.md for v0.2.5-wasm (`83c406a`, github-actions[bot])
+
+**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.2.6-wasm...v0.2.7-wasm
+
 ## v0.2.6-wasm (2027-01-01)
 
 ### Performance
