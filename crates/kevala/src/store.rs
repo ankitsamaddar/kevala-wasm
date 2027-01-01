@@ -76,20 +76,24 @@ impl Store {
             if t.dtype == DType::Q8 && (t.block == 0 || t.block % 16 != 0) {
                 return Err(format!("tensor {}: q8 block must be a positive multiple of 16", t.name));
             }
+            if t.dtype == DType::Q4_0 && (t.block == 0 || t.block % 32 != 0) {
+                return Err(format!("tensor {}: q4_0 block must be a positive multiple of 32", t.name));
+            }
             let end = t.offset.checked_add(t.size);
             let send = t.scales_offset.checked_add(t.scales_size);
-            if end.is_none_or(|end| end > buf.len()) || (t.dtype == DType::Q8 && send.is_none_or(|end| end > buf.len()))
+            if end.is_none_or(|end| end > buf.len())
+                || (matches!(t.dtype, DType::Q8 | DType::Q4_0) && send.is_none_or(|end| end > buf.len()))
             {
                 return Err(format!("tensor {} lies outside the pack ({} bytes)", t.name, buf.len()));
             }
             let element = match t.dtype {
                 DType::F32 => 4,
                 DType::Bf16 => 2,
-                DType::Q8 => 1,
+                DType::Q8 | DType::Q4_0 => 1,
             };
             if t.offset % element != 0
                 || t.size % element != 0
-                || (t.dtype == DType::Q8 && (t.scales_offset % 4 != 0 || t.scales_size % 4 != 0))
+                || (matches!(t.dtype, DType::Q8 | DType::Q4_0) && (t.scales_offset % 4 != 0 || t.scales_size % 4 != 0))
             {
                 return Err(format!("tensor {} has an unaligned typed view", t.name));
             }
@@ -135,6 +139,20 @@ impl Store {
                     ),
                 }
             },
+            DType::Q4_0 => panic!("use Store::q4_0_view for q4_0 tensor {}", t.name),
+        }
+    }
+
+    pub fn q4_0_view(&self, t: &TensorInfo) -> (&[u8], &[f32], usize, usize, usize) {
+        debug_assert!(t.dtype == DType::Q4_0);
+        unsafe {
+            (
+                std::slice::from_raw_parts(self.buf.ptr.add(t.offset), t.size),
+                std::slice::from_raw_parts(self.buf.ptr.add(t.scales_offset) as *const f32, t.scales_size / 4),
+                t.rows(),
+                t.cols(),
+                t.block,
+            )
         }
     }
 

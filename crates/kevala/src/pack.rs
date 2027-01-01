@@ -27,6 +27,7 @@ pub enum DType {
     F32,
     Bf16,
     Q8,
+    Q4_0,
 }
 
 impl DType {
@@ -35,6 +36,7 @@ impl DType {
             DType::F32 => "f32",
             DType::Bf16 => "bf16",
             DType::Q8 => "q8",
+            DType::Q4_0 => "q4_0",
         }
     }
 }
@@ -129,6 +131,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<Header, String> {
             Some("f32") => DType::F32,
             Some("bf16") => DType::Bf16,
             Some("q8") => DType::Q8,
+            Some("q4_0") => DType::Q4_0,
             other => return Err(format!("tensor {name}: unsupported dtype {other:?}")),
         };
         let shape: Vec<usize> = t
@@ -166,6 +169,16 @@ pub fn parse_header(bytes: &[u8]) -> Result<Header, String> {
                         == Some(info.scales_size)
                     && info.scales_offset % ALIGN == 0
             }
+            DType::Q4_0 => {
+                info.shape.len() == 2
+                    && info.block > 0
+                    && info.block % 32 == 0
+                    && info.cols() % info.block == 0
+                    && info.size * 2 == numel
+                    && info.rows().checked_mul(info.cols() / info.block).and_then(|n| n.checked_mul(4))
+                        == Some(info.scales_size)
+                    && info.scales_offset % ALIGN == 0
+            }
         };
         if !ok || info.offset % ALIGN != 0 {
             return Err(format!("tensor {}: inconsistent layout", info.name));
@@ -173,7 +186,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<Header, String> {
         let data_end =
             info.offset.checked_add(info.size).ok_or_else(|| format!("tensor {}: range overflows usize", info.name))?;
         end = end.max(data_end);
-        if dtype == DType::Q8 {
+        if matches!(dtype, DType::Q8 | DType::Q4_0) {
             let scales_end = info
                 .scales_offset
                 .checked_add(info.scales_size)
@@ -406,6 +419,7 @@ pub fn subset(
         }
         let elem = match t.dtype {
             DType::Q8 => 1,
+            DType::Q4_0 => return Err(format!("{}: sharded slicing is not supported for q4_0", t.name)),
             DType::Bf16 => 2,
             DType::F32 => 4,
         };

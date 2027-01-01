@@ -13,6 +13,7 @@ pub mod content;
 pub mod convert;
 pub mod crivo;
 pub mod direct_options;
+pub mod gemma3;
 pub mod gemma4;
 pub mod gpu;
 pub mod h2o;

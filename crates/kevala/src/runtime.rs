@@ -49,6 +49,10 @@ fn load_kev(b: AlignedBuf) -> Result<Box<dyn Model>, String> {
     Ok(Box::new(crate::kev::KevEngine::load(b)?))
 }
 
+fn load_gemma3(b: AlignedBuf) -> Result<Box<dyn Model>, String> {
+    Ok(Box::new(crate::gemma3::Gemma3Engine::load(b)?))
+}
+
 fn load_gemma4(b: AlignedBuf) -> Result<Box<dyn Model>, String> {
     Ok(Box::new(crate::gemma4::Gemma4Engine::load(b)?))
 }
@@ -70,6 +74,8 @@ pub const FAMILIES: &[Family] = &[
     Family { arch: "laya", load: load_laya },
     // Qwen3.5 hybrid decoder + pointer head (jaredpalmer/kev), or direct option scoring (SemIf)
     Family { arch: "kev", load: load_kev },
+    // Gemma 3 dense causal decoder (`gemma3-270m-q4_0`, `gemma3-270m-q8`)
+    Family { arch: "gemma3_text", load: load_gemma3 },
     // Gemma 4 dense text decoder + direct option scoring (Google)
     Family { arch: "gemma4", load: load_gemma4 },
     // Qwen3.5 text backbone + joint schema transformer head (Cloudflare)

@@ -260,6 +260,28 @@ pub unsafe extern "C" fn kevala_decide(ptr: *const u8, len: usize) -> u32 {
     })())
 }
 
+/// Runs greedy autoregressive generation on a loaded `gemma3_text` engine.
+/// Writes `{"text","prompt_tokens","generated_tokens"}` to `kevala_out_ptr/len`.
+///
+/// # Safety
+/// `ptr` must be valid for reads of `len` UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kevala_generate(ptr: *const u8, len: usize, max_tokens: usize) -> u32 {
+    done((|| {
+        let prompt = input(ptr, len)?;
+        let e: &mut kevala::gemma3::Gemma3Engine = family("a gemma3_text model")?;
+        let (text, prompt_tokens, generated_tokens) = e.generate(prompt, max_tokens)?;
+        st().out = Value::Object(vec![
+            ("text".into(), Value::Str(text)),
+            ("prompt_tokens".into(), Value::Num(prompt_tokens as f64)),
+            ("generated_tokens".into(), Value::Num(generated_tokens as f64)),
+        ])
+        .to_json()
+        .into_bytes();
+        Ok(())
+    })())
+}
+
 /// Tokenizes a request for an external trunk. Writes the segment table as u32s:
 /// `tokens, segments, then per segment start, len, qtype, markers, marker positions...`.
 ///

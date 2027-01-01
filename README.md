@@ -41,7 +41,7 @@ Pre-converted `.kevala` packs (with `.manifest.json` metadata and `SHA256SUMS.tx
 | **Stage 1** | `potion-base-8m-q8.kevala` | 8.76 MiB | English static embeddings (`29,528 × 256`, block-32 `q8`) |
 | **Stage 1** | `blink-multilingual-64m-int8.kevala` | 72.14 MiB | Multilingual static embeddings (`250,000 × 256`, lossless `int8`) |
 | **Stage 2** | `vela3.1-pico-150m-q8.kevala` | 169.78 MiB | Reranker / decision model (`crivo-150m-q8` & `crivo-68m-q8` also available) |
-| **Stage 3** | `gemma3-270m-q4_0.kevala` | 160.02 MiB | Generative / RAG model (`lfm25-350m-q4km` & Q8 baselines also available) |
+| **Stage 3** | `gemma3-270m-q4_0.kevala` | 191.86 MiB | Generative / RAG model (`lfm25-350m-q4km` & Q8 baselines also available) |
 
 ## Android 15 WebView Benchmarks (`gemma3-270m-q4_0`, 160 MiB cold DRAM, 1T)
 
