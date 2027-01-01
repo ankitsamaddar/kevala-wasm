@@ -2,16 +2,12 @@
 
 All notable changes to `kevala-wasm` are documented in this file.
 
-## v0.2.2-wasm (2027-01-01)
+## v0.2.3-wasm (2027-01-01)
 
 ### Performance
-- perf(gemma3): zero-alloc scratch, shared quant, 4-row q8_simd, SIMD attention (`401b4ee`, ankit)
-- perf(runtime): add 2ms simd128 vs relaxed-simd startup probe; update v0.2.2 benchmarks (`eb668e2`, ankit)
+- perf(gemma3): 4-token tiled prefill matvec and KVLATOK v2 tokenizer repacker (`32b803c`, ankit)
 
-### Documentation
-- docs: update CHANGELOG.md for v0.2.1-wasm (`e372e93`, github-actions[bot])
-
-**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.2.1-wasm...v0.2.2-wasm
+**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.2.2-wasm...v0.2.3-wasm
 
 ## v0.2.1-wasm (2027-01-01)
 
