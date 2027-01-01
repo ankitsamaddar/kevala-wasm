@@ -261,7 +261,12 @@ impl Gemma3Engine {
         let cfg = Gemma3Config::from_json(header.config())?;
         let info = header.json.get("model").cloned().unwrap_or(Value::Null);
         let tok_bytes = &buf.as_slice()[header.tokenizer_offset..header.tokenizer_offset + header.tokenizer_size];
-        let tok = Tokenizer::from_bytes(tok_bytes)?;
+        let tok = if tok_bytes.starts_with(b"{") {
+            let json = std::str::from_utf8(tok_bytes).map_err(|e| e.to_string())?;
+            Tokenizer::from_hf_json(json)?
+        } else {
+            Tokenizer::from_bytes(tok_bytes)?
+        };
         let store = Store::new(buf, header.tensors)?;
 
         let get = |name: &str| store.info(name).cloned();
