@@ -57,6 +57,14 @@ fn load_clef(b: AlignedBuf) -> Result<Box<dyn Model>, String> {
     Ok(Box::new(crate::clef::ClefEngine::load(b)?))
 }
 
+fn load_vela3(b: AlignedBuf) -> Result<Box<dyn Model>, String> {
+    Ok(Box::new(crate::vela3::Vela3Engine::load(b)?))
+}
+
+fn load_crivo(b: AlignedBuf) -> Result<Box<dyn Model>, String> {
+    Ok(Box::new(crate::crivo::CrivoEngine::load(b)?))
+}
+
 pub const FAMILIES: &[Family] = &[
     // ModernBERT encoder + decision head (convaiinnovations/laya)
     Family { arch: "laya", load: load_laya },
@@ -66,6 +74,10 @@ pub const FAMILIES: &[Family] = &[
     Family { arch: "gemma4", load: load_gemma4 },
     // Qwen3.5 text backbone + joint schema transformer head (Cloudflare)
     Family { arch: "clef", load: load_clef },
+    // UltraBERT bidirectional encoder + cosine/MLP readout (vllm-sr/vela3.1-pico-150m)
+    Family { arch: "vela3", load: load_vela3 },
+    // ModernBERT/Ettin + [OPT] marker scorer (tardellirs/crivo-68m, crivo-150m)
+    Family { arch: "crivo", load: load_crivo },
 ];
 
 /// The family a pack declares (`laya` when the header predates `config.arch`).

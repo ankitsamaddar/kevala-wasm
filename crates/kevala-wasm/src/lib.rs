@@ -31,6 +31,7 @@ mod cpu_bench;
 
 mod clef_head;
 mod cpu_tune;
+mod q4_relaxed;
 
 #[derive(Default)]
 struct State {

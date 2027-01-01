@@ -1,0 +1,93 @@
+name: Build & Publish kevala WASM
+
+on:
+  push:
+    branches: [custom/offline-wasm, main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build simd128 fallback (.wasm)
+        run: |
+          RUSTFLAGS="-C target-feature=+simd128" \
+            cargo build --release --target wasm32-unknown-unknown -p kevala-wasm
+          mkdir -p dist
+          cp target/wasm32-unknown-unknown/release/kevala_wasm.wasm dist/kevala_wasm_s128.wasm
+
+      - name: Build relaxed-simd (.wasm)
+        run: |
+          RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" \
+            cargo build --release --target wasm32-unknown-unknown -p kevala-wasm
+          cp target/wasm32-unknown-unknown/release/kevala_wasm.wasm dist/kevala_wasm_rs.wasm
+
+      - name: Copy JS runtime
+        run: |
+          cp js/kevala-llmos-runtime.js js/sw.js js/thread.js dist/
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Smoke-check WASM exports
+        run: |
+          node -e '
+            const fs = require("fs");
+            for (const f of ["dist/kevala_wasm_s128.wasm", "dist/kevala_wasm_rs.wasm"]) {
+              const b = fs.readFileSync(f);
+              if (!WebAssembly.validate(b)) throw new Error("Invalid WASM: " + f);
+              const m = new WebAssembly.Module(b);
+              const exps = WebAssembly.Module.exports(m).map(e => e.name);
+              for (const req of ["kevala_q4_matvec", "kevala_q4_prefill_4tok", "kevala_q4_classify_rows", "kevala_q4_has_relaxed_simd"]) {
+                if (!exps.includes(req)) throw new Error(`Missing ${req} in ${f}`);
+              }
+              console.log("OK:", f, b.length, "bytes");
+            }
+          '
+
+      - name: Compress archives & generate SHA256SUMS
+        run: |
+          VER="${GITHUB_REF_NAME:-dev}"
+          gzip -9 -k dist/kevala_wasm_s128.wasm
+          gzip -9 -k dist/kevala_wasm_rs.wasm
+          (cd dist && zip -9 -r "../kevala-wasm-${VER}.zip" *.wasm *.js)
+          tar -czf "kevala-wasm-${VER}.tar.gz" -C dist $(cd dist && ls *.wasm *.js)
+          mv "kevala-wasm-${VER}.zip" "kevala-wasm-${VER}.tar.gz" dist/
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kevala-wasm-dist
+          path: dist/
+
+      - name: Publish GitHub Release with changelog
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/kevala-wasm-*.zip
+            dist/kevala-wasm-*.tar.gz
+            dist/*.wasm.gz
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          make_latest: true

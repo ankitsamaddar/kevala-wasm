@@ -11,6 +11,7 @@
 pub mod clef;
 pub mod content;
 pub mod convert;
+pub mod crivo;
 pub mod direct_options;
 pub mod gemma4;
 pub mod gpu;
@@ -27,4 +28,5 @@ pub mod store;
 pub mod tokenizer;
 pub mod torchpt;
 pub mod unicode;
+pub mod vela3;
 mod unicode_tables;

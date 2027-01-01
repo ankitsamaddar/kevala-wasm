@@ -23,6 +23,7 @@ import laya from "./laya.js";
 import kev from "./kev.js";
 import gemma4 from "./gemma4.js";
 import clef from "./clef.js";
+import vela3 from "./vela3.js";
 
 const ARCHS = new Map();
 
@@ -56,3 +57,4 @@ registerArch(laya);
 registerArch(kev);
 registerArch(gemma4);
 registerArch(clef);
+registerArch(vela3);
