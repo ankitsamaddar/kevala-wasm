@@ -1,4 +1,30 @@
-<h1 align="center">kevala</h1>
+<h1 align="center">kevala-wasm</h1>
+
+<p align="center"><b>Offline CPU-only WebView/WASM fork of <a href="https://github.com/bvolpato/kevala">bvolpato/kevala</a> with <code>relaxed-simd</code> Q4_0 kernels and multi-threading by default (<code>COOP</code>/<code>COEP</code>).</b></p>
+
+> **Default branch:** `custom/offline-wasm` · **Latest release:** [`v0.1.0-wasm`](https://github.com/ankitsamaddar/kevala-wasm/releases/tag/v0.1.0-wasm) · **Guide:** [`AGENTS.md`](AGENTS.md) · **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)
+
+### Key Changes in This Fork
+
+`kevala-wasm` targets **Rust → `wasm32-unknown-unknown`** (CPU-only, no WebGPU, no Emscripten, no native Android NDK `.so`) for desktop Electron and Android WebView runtimes.
+
+- **Dual WASM artifacts:** `kevala_wasm_rs.wasm` (`+simd128,+relaxed-simd`) and `kevala_wasm_s128.wasm` (`+simd128` fallback).
+- **Multi-threading by default:** `js/sw.js` injects `COOP`/`COEP`/`CORP` headers for `SharedArrayBuffer` with a one-time reload, paired with `js/thread.js` (persistent worker pool) and `js/kevala-llmos-runtime.js`. Falls back automatically to single-threaded `relaxed-simd` when `crossOriginIsolated === false`.
+- **Q4_0 kernels:** `kevala_q4_matvec`, `kevala_q4_prefill_4tok`, `kevala_q4_classify_rows` (partial `lm_head`), and `kevala_q4_has_relaxed_simd`.
+
+### Android 15 WebView Benchmarks (`gemma3-270m-q4_0`, 160 MiB cold DRAM, 1T)
+
+Measured on Android 15 WebView (8-core CPU, `crossOriginIsolated: false`, `relaxed-simd: true`):
+
+| Kernel build | Matvec | E2E decode | Prefill (4 tok) | `q4_classify_rows` (4 labels) |
+|---|---:|---:|---:|---:|
+| `simd128` fallback | 77.50 ms (12.9 tok/s) | 82.05 ms (12.2 tok/s) | 38.9 tok/s | — |
+| `relaxed-simd` | **38.56 ms (25.9 tok/s)** | **42.50 ms (23.5 tok/s)** | **101.1 tok/s** | **1.2 µs** |
+| `relaxed-simd` (fused loop) | 14.37 ms layers + 20.70 ms `lm_head` | **35.07 ms (28.5 tok/s)** | — | **1.00 µs** |
+
+## Upstream `kevala` Documentation
+
+<h2 align="center">kevala</h2>
 
 <p align="center"><b>Ask questions about text with Laya, Kev, H2O-Lightning, Clef-flash, SemIf, and Gemma 4 running on the user's own hardware.</b></p>
 
