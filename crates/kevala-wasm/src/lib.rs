@@ -273,8 +273,8 @@ pub unsafe extern "C" fn kevala_generate(ptr: *const u8, len: usize, max_tokens:
         let (text, prompt_tokens, generated_tokens) = e.generate(prompt, max_tokens)?;
         st().out = Value::Object(vec![
             ("text".into(), Value::Str(text)),
-            ("prompt_tokens".into(), Value::Num(prompt_tokens as f64)),
-            ("generated_tokens".into(), Value::Num(generated_tokens as f64)),
+            ("prompt_tokens".into(), Value::Float(prompt_tokens as f64)),
+            ("generated_tokens".into(), Value::Float(generated_tokens as f64)),
         ])
         .to_json()
         .into_bytes();

@@ -261,7 +261,7 @@ impl Gemma3Engine {
         let cfg = Gemma3Config::from_json(header.config())?;
         let info = header.json.get("model").cloned().unwrap_or(Value::Null);
         let tok_bytes = &buf.as_slice()[header.tokenizer_offset..header.tokenizer_offset + header.tokenizer_size];
-        let tok = Tokenizer::from_json_bytes(tok_bytes)?;
+        let tok = Tokenizer::from_bytes(tok_bytes)?;
         let store = Store::new(buf, header.tensors)?;
 
         let get = |name: &str| store.info(name).cloned();
@@ -508,7 +508,7 @@ impl Gemma3Engine {
             gen_ids.push(next_id);
             hidden = self.step_hidden(next_id);
         }
-        let text = self.tok.decode(&gen_ids);
+        let text = self.tok.decode(&gen_ids)?;
         Ok((text, prompt_len, gen_ids.len()))
     }
 }
@@ -539,13 +539,13 @@ impl Model for Gemma3Engine {
             }
             let (next_id, _) = self.argmax_lm_head(&hidden);
             let mut next_ids = vec![next_id];
-            let decoded = self.tok.decode(&next_ids);
+            let decoded = self.tok.decode(&next_ids)?;
             next_ids.clear();
             results.push(Value::Object(vec![
                 ("text".into(), Value::Str(decoded)),
                 (
                     "usage".into(),
-                    Value::Object(vec![("total_tokens".into(), Value::Num(ids.len() as f64))]),
+                    Value::Object(vec![("total_tokens".into(), Value::Float(ids.len() as f64))]),
                 ),
             ]));
         }
