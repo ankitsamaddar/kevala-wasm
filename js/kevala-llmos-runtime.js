@@ -38,15 +38,51 @@ export async function ensureIsolation(swUrl = 'sw.js') {
   }
 }
 
-/** Try +relaxed-simd build first, automatically fall back to plain +simd128. */
-export async function compileBest(baseUrl) {
+/**
+ * Runs a ~2 ms micro-probe comparing +simd128 vs +relaxed-simd `kevala_q4_matvec`
+ * so non-VNNI x86-64 CPUs automatically pick `simd128` while ARMv8.2+ dotprod CPUs
+ * keep `relaxed-simd`.
+ */
+async function probeFastest(rsMod, s128Mod) {
+  const bench = async (mod) => {
+    const { exports: ex } = await WebAssembly.instantiate(mod, {});
+    if (!ex.kevala_q4_matvec || !ex.kevala_alloc || !ex.kevala_free) return Infinity;
+    const rows = 256, cols = 640, bpr = cols / 32;
+    const dBytes = rows * bpr * 16, sBytes = rows * bpr * 4;
+    const wPtr = ex.kevala_alloc(dBytes);
+    const scPtr = ex.kevala_alloc(sBytes);
+    const xqPtr = ex.kevala_alloc(cols);
+    const xsPtr = ex.kevala_alloc(bpr * 4);
+    const xbPtr = ex.kevala_alloc(bpr * 4);
+    const outPtr = ex.kevala_alloc(rows * 4);
+    ex.kevala_q4_matvec(wPtr, scPtr, xqPtr, xsPtr, xbPtr, outPtr, rows, cols);
+    const t0 = performance.now();
+    for (let i = 0; i < 8; i++) ex.kevala_q4_matvec(wPtr, scPtr, xqPtr, xsPtr, xbPtr, outPtr, rows, cols);
+    const dt = performance.now() - t0;
+    ex.kevala_free(outPtr, rows * 4);
+    ex.kevala_free(xbPtr, bpr * 4);
+    ex.kevala_free(xsPtr, bpr * 4);
+    ex.kevala_free(xqPtr, cols);
+    ex.kevala_free(scPtr, sBytes);
+    ex.kevala_free(wPtr, dBytes);
+    return dt;
+  };
   try {
-    const mod = await WebAssembly.compileStreaming(fetch(`${baseUrl}_rs.wasm`));
-    return { module: mod, simd: 'relaxed-simd' };
+    const [tRs, tS128] = await Promise.all([bench(rsMod), bench(s128Mod)]);
+    return tS128 <= tRs ? { module: s128Mod, simd: 'simd128' } : { module: rsMod, simd: 'relaxed-simd' };
   } catch {
-    const mod = await WebAssembly.compileStreaming(fetch(`${baseUrl}_s128.wasm`));
-    return { module: mod, simd: 'simd128' };
+    return { module: s128Mod, simd: 'simd128' };
   }
+}
+
+/** Compile both +relaxed-simd and +simd128 when available and pick the faster one at runtime. */
+export async function compileBest(baseUrl, { autoProbe = true } = {}) {
+  const s128P = WebAssembly.compileStreaming(fetch(`${baseUrl}_s128.wasm`));
+  const rsP = WebAssembly.compileStreaming(fetch(`${baseUrl}_rs.wasm`)).catch(() => null);
+  const [s128Mod, rsMod] = await Promise.all([s128P, rsP]);
+  if (!rsMod) return { module: s128Mod, simd: 'simd128' };
+  if (!autoProbe) return { module: rsMod, simd: 'relaxed-simd' };
+  return probeFastest(rsMod, s128Mod);
 }
 
 /** Mobile-safe shared WebAssembly.Memory reservation step-down (4 GiB -> 3 -> 2 -> need). */

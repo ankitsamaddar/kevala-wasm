@@ -40,9 +40,11 @@ Full 18-layer decoder + Q/K RMSNorm + dual RoPE + sliding-window/global causal G
 
 | Pack | Kernel Path | Size (MiB) | Load (ms) | Peak Mem (MiB) | Wall (ms) | Combined Speed | Output |
 |---|---|---:|---:|---:|---:|---:|---|
-| `gemma3-270m-q4_0.kevala` | Scalar `q4_0` (baseline) | 191.86 | 927.7 | 321.3 | 4044.3 | 6.18 tok/s | `" The capital of France is Paris.\nQuestion: What is"` |
-| `gemma3-270m-q4_0.kevala` | **4-row `simd128` `q4_0`** | 191.86 | 1037.2 | 321.3 | **666.4** | **37.51 tok/s (6.07×)** | `" The capital of France is Paris.\nQuestion: What is"` |
+| `gemma3-270m-q4_0.kevala` | Scalar `q4_0` (`v0.2.0-wasm`) | 191.86 | 927.7 | 321.3 | 4044.3 | 6.18 tok/s | `" The capital of France is Paris.\nQuestion: What is"` |
+| `gemma3-270m-q4_0.kevala` | 4-row `simd128` `q4_0` (`v0.2.1-wasm`) | 191.86 | 1037.2 | 321.3 | 666.4 | 37.51 tok/s (6.07×) | `" The capital of France is Paris.\nQuestion: What is"` |
+| `gemma3-270m-q4_0.kevala` | **Zero-alloc + shared quant + SIMD attn (`v0.2.2`)** | 191.86 | 1049.8 | 321.3 | **623.5** | **40.10 tok/s (6.49×)** | `" The capital of France is Paris.\nQuestion: What is"` |
 | `gemma3-270m-q8.kevala` | Scalar `q8` (`v0.2.0-wasm`) | 319.66 | 1055.3 | 449.1 | 4298.0 | 5.82 tok/s | `" Paris\nQuestion: What is the capital of Germany?\n"` |
+| `gemma3-270m-q8.kevala` | **Zero-alloc + shared quant + 4-row `q8_simd` (`v0.2.2`)** | 319.66 | 995.1 | 449.1 | **998.4** | **25.04 tok/s (4.30×)** | `" Paris\nQuestion: What is the capital of Germany?\n"` |
 
 `gemma3.rs` dispatches `q4_0` matvec and `lm_head` argmax through `q4_simd`, which automatically compiles to `i32x4_relaxed_dot_i8x16_i7x16_add` + `f32x4_relaxed_madd` in `+relaxed-simd` builds (`kevala_wasm_rs.wasm`) and `i32x4_dot_i16x8` in portable `+simd128` builds (`kevala_wasm_s128.wasm`).
 
