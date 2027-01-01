@@ -1,3 +1,4 @@
+#![cfg_attr(all(target_arch = "wasm32", target_feature = "atomics"), feature(stdarch_wasm_atomic_wait))]
 //! kevala: a dependency-free engine for System 1 decision models (Laya, Kev, SemIf, H2O, Clef, Gemma 4), built
 //! for WebAssembly and WebGPU.
 //!

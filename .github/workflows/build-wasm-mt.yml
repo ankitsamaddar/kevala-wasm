@@ -29,7 +29,7 @@ jobs:
       - name: Build shared-memory simd128 MT (.wasm)
         env:
           RUSTFLAGS: >-
-            -C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals
+            -Zunstable-target-features -C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals
             -C link-arg=--shared-memory
             -C link-arg=--import-memory
             -C link-arg=--max-memory=2147483648
@@ -44,7 +44,7 @@ jobs:
       - name: Build shared-memory relaxed-simd MT (.wasm)
         env:
           RUSTFLAGS: >-
-            -C target-feature=+simd128,+relaxed-simd,+atomics,+bulk-memory,+mutable-globals
+            -Zunstable-target-features -C target-feature=+simd128,+relaxed-simd,+atomics,+bulk-memory,+mutable-globals
             -C link-arg=--shared-memory
             -C link-arg=--import-memory
             -C link-arg=--max-memory=2147483648
