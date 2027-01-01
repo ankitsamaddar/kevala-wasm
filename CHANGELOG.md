@@ -2,6 +2,13 @@
 
 All notable changes to `kevala-wasm` are documented in this file.
 
+## v0.2.1-wasm (2027-01-01)
+
+### Performance
+- perf(gemma3): wire 4-row simd128/relaxed-simd q4_0 kernel; update pipeline docs (`fddc50a`, ankit)
+
+**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.2.0-wasm...v0.2.1-wasm
+
 ## v0.2.0-wasm (2027-01-01)
 
 ### Features
