@@ -142,6 +142,7 @@ fn apply_rope(v: &mut [f32], head_dim: usize, pos: usize, inv_freq: &[f32]) {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn dot_q4_0_row(data: &[u8], scales: &[f32], row: usize, cols: usize, x: &[f32]) -> f32 {
     let bpr = cols / 32;
     let rb = &data[row * bpr * 16..(row + 1) * bpr * 16];
@@ -187,14 +188,313 @@ fn dot_q8_row(store: &Store, t: &TensorInfo, row: usize, x: &[f32]) -> f32 {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod q4_simd {
+    use core::arch::wasm32::*;
+
+    #[inline(always)]
+    unsafe fn hsum_f32x4(v: v128) -> f32 {
+        let shuf = i32x4_shuffle::<2, 3, 0, 1>(v, v);
+        let s2 = f32x4_add(v, shuf);
+        let shuf2 = i32x4_shuffle::<1, 0, 3, 2>(s2, s2);
+        f32x4_extract_lane::<0>(f32x4_add(s2, shuf2))
+    }
+
+    pub fn quantize_x_q8(x: &[f32]) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
+        let bpr = x.len() / 32;
+        let mut xq = vec![0i8; bpr * 32];
+        let mut xs = vec![0.0f32; bpr];
+        let mut xb = vec![0.0f32; bpr];
+        for b in 0..bpr {
+            let src = &x[b * 32..(b + 1) * 32];
+            let mut max_abs = 0.0f32;
+            for &v in src {
+                let a = v.abs();
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            if max_abs < 1e-30 {
+                continue;
+            }
+            let scale = max_abs / 127.0;
+            let inv = 127.0 / max_abs;
+            xs[b] = scale;
+            let mut sum_q = 0i32;
+            for j in 0..32 {
+                let q = (src[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                xq[b * 32 + j] = q;
+                sum_q += q as i32;
+            }
+            xb[b] = sum_q as f32;
+        }
+        (xq, xs, xb)
+    }
+
+    #[inline(always)]
+    unsafe fn dot_row_q4(
+        rb: *const u8,
+        rs: *const f32,
+        xq: *const i8,
+        xs: *const f32,
+        xb: *const f32,
+        bpr: usize,
+    ) -> f32 {
+        let mask_lo = u8x16_splat(0x0f);
+        let mut acc = f32x4_splat(0.0);
+        let mut m = 0.0f32;
+        #[cfg(target_feature = "relaxed-simd")]
+        let zero = i32x4_splat(0);
+
+        for b in 0..bpr {
+            let bo = b * 16;
+            let xv0 = v128_load(xq.add(b * 32) as *const v128);
+            let xv1 = v128_load(xq.add(b * 32 + 16) as *const v128);
+            let v = v128_load(rb.add(bo) as *const v128);
+            let qlo = v128_and(v, mask_lo);
+            let qhi = v128_and(u16x8_shr(v, 4), mask_lo);
+            let s = *rs.add(b) * *xs.add(b);
+            #[cfg(target_feature = "relaxed-simd")]
+            {
+                let sum_i = i32x4_relaxed_dot_i8x16_i7x16_add(
+                    xv1,
+                    qhi,
+                    i32x4_relaxed_dot_i8x16_i7x16_add(xv0, qlo, zero),
+                );
+                acc = f32x4_relaxed_madd(f32x4_convert_i32x4(sum_i), f32x4_splat(s), acc);
+            }
+            #[cfg(not(target_feature = "relaxed-simd"))]
+            {
+                let d0 = i32x4_dot_i16x8(i16x8_extend_low_u8x16(qlo), i16x8_extend_low_i8x16(xv0));
+                let d1 = i32x4_dot_i16x8(i16x8_extend_high_u8x16(qlo), i16x8_extend_high_i8x16(xv0));
+                let d2 = i32x4_dot_i16x8(i16x8_extend_low_u8x16(qhi), i16x8_extend_low_i8x16(xv1));
+                let d3 = i32x4_dot_i16x8(i16x8_extend_high_u8x16(qhi), i16x8_extend_high_i8x16(xv1));
+                let sum_i = i32x4_add(i32x4_add(d0, d1), i32x4_add(d2, d3));
+                acc = f32x4_add(acc, f32x4_mul(f32x4_convert_i32x4(sum_i), f32x4_splat(s)));
+            }
+            m += *xb.add(b) * s;
+        }
+        hsum_f32x4(acc) - 8.0 * m
+    }
+
+    pub fn matvec_q4_0(data: &[u8], scales: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+        let (xq, xs, xb) = quantize_x_q8(x);
+        let bpr = cols / 32;
+        let stride_d = bpr * 16;
+        unsafe {
+            let w_data = data.as_ptr();
+            let w_scales = scales.as_ptr();
+            let xq_p = xq.as_ptr();
+            let xs_p = xs.as_ptr();
+            let xb_p = xb.as_ptr();
+            let out_p = out.as_mut_ptr();
+            let mask_lo = u8x16_splat(0x0f);
+            #[cfg(target_feature = "relaxed-simd")]
+            let zero = i32x4_splat(0);
+
+            let mut r = 0usize;
+            while r + 4 <= rows {
+                let rb0 = w_data.add(r * stride_d);
+                let rb1 = w_data.add((r + 1) * stride_d);
+                let rb2 = w_data.add((r + 2) * stride_d);
+                let rb3 = w_data.add((r + 3) * stride_d);
+                let rs0 = w_scales.add(r * bpr);
+                let rs1 = w_scales.add((r + 1) * bpr);
+                let rs2 = w_scales.add((r + 2) * bpr);
+                let rs3 = w_scales.add((r + 3) * bpr);
+
+                let mut a0 = f32x4_splat(0.0);
+                let mut a1 = f32x4_splat(0.0);
+                let mut a2 = f32x4_splat(0.0);
+                let mut a3 = f32x4_splat(0.0);
+                let mut m0 = 0.0f32;
+                let mut m1 = 0.0f32;
+                let mut m2 = 0.0f32;
+                let mut m3 = 0.0f32;
+
+                for b in 0..bpr {
+                    let bo = b * 16;
+                    let xv0 = v128_load(xq_p.add(b * 32) as *const v128);
+                    let xv1 = v128_load(xq_p.add(b * 32 + 16) as *const v128);
+                    #[cfg(not(target_feature = "relaxed-simd"))]
+                    let (x0_lo, x0_hi, x1_lo, x1_hi) = (
+                        i16x8_extend_low_i8x16(xv0),
+                        i16x8_extend_high_i8x16(xv0),
+                        i16x8_extend_low_i8x16(xv1),
+                        i16x8_extend_high_i8x16(xv1),
+                    );
+                    let xsb = *xs_p.add(b);
+                    let xbb = *xb_p.add(b);
+
+                    macro_rules! acc_row {
+                        ($rb:expr, $rs:expr, $a:expr, $m:expr) => {{
+                            let v = v128_load($rb.add(bo) as *const v128);
+                            let qlo = v128_and(v, mask_lo);
+                            let qhi = v128_and(u16x8_shr(v, 4), mask_lo);
+                            let s = *$rs.add(b) * xsb;
+                            #[cfg(target_feature = "relaxed-simd")]
+                            {
+                                let sum_i = i32x4_relaxed_dot_i8x16_i7x16_add(
+                                    xv1,
+                                    qhi,
+                                    i32x4_relaxed_dot_i8x16_i7x16_add(xv0, qlo, zero),
+                                );
+                                $a = f32x4_relaxed_madd(f32x4_convert_i32x4(sum_i), f32x4_splat(s), $a);
+                            }
+                            #[cfg(not(target_feature = "relaxed-simd"))]
+                            {
+                                let d0 = i32x4_dot_i16x8(i16x8_extend_low_u8x16(qlo), x0_lo);
+                                let d1 = i32x4_dot_i16x8(i16x8_extend_high_u8x16(qlo), x0_hi);
+                                let d2 = i32x4_dot_i16x8(i16x8_extend_low_u8x16(qhi), x1_lo);
+                                let d3 = i32x4_dot_i16x8(i16x8_extend_high_u8x16(qhi), x1_hi);
+                                let sum_i = i32x4_add(i32x4_add(d0, d1), i32x4_add(d2, d3));
+                                $a = f32x4_add($a, f32x4_mul(f32x4_convert_i32x4(sum_i), f32x4_splat(s)));
+                            }
+                            $m += xbb * s;
+                        }};
+                    }
+                    acc_row!(rb0, rs0, a0, m0);
+                    acc_row!(rb1, rs1, a1, m1);
+                    acc_row!(rb2, rs2, a2, m2);
+                    acc_row!(rb3, rs3, a3, m3);
+                }
+                *out_p.add(r) = hsum_f32x4(a0) - 8.0 * m0;
+                *out_p.add(r + 1) = hsum_f32x4(a1) - 8.0 * m1;
+                *out_p.add(r + 2) = hsum_f32x4(a2) - 8.0 * m2;
+                *out_p.add(r + 3) = hsum_f32x4(a3) - 8.0 * m3;
+                r += 4;
+            }
+            while r < rows {
+                *out_p.add(r) = dot_row_q4(w_data.add(r * stride_d), w_scales.add(r * bpr), xq_p, xs_p, xb_p, bpr);
+                r += 1;
+            }
+        }
+    }
+
+    pub fn argmax_q4_0(data: &[u8], scales: &[f32], rows: usize, cols: usize, x: &[f32]) -> (u32, f32) {
+        let (xq, xs, xb) = quantize_x_q8(x);
+        let bpr = cols / 32;
+        let stride_d = bpr * 16;
+        let mut best_id = 0u32;
+        let mut best_v = f32::NEG_INFINITY;
+        unsafe {
+            let w_data = data.as_ptr();
+            let w_scales = scales.as_ptr();
+            let xq_p = xq.as_ptr();
+            let xs_p = xs.as_ptr();
+            let xb_p = xb.as_ptr();
+            let mask_lo = u8x16_splat(0x0f);
+            #[cfg(target_feature = "relaxed-simd")]
+            let zero = i32x4_splat(0);
+
+            let mut r = 0usize;
+            while r + 4 <= rows {
+                let rb0 = w_data.add(r * stride_d);
+                let rb1 = w_data.add((r + 1) * stride_d);
+                let rb2 = w_data.add((r + 2) * stride_d);
+                let rb3 = w_data.add((r + 3) * stride_d);
+                let rs0 = w_scales.add(r * bpr);
+                let rs1 = w_scales.add((r + 1) * bpr);
+                let rs2 = w_scales.add((r + 2) * bpr);
+                let rs3 = w_scales.add((r + 3) * bpr);
+
+                let mut a0 = f32x4_splat(0.0);
+                let mut a1 = f32x4_splat(0.0);
+                let mut a2 = f32x4_splat(0.0);
+                let mut a3 = f32x4_splat(0.0);
+                let mut m0 = 0.0f32;
+                let mut m1 = 0.0f32;
+                let mut m2 = 0.0f32;
+                let mut m3 = 0.0f32;
+
+                for b in 0..bpr {
+                    let bo = b * 16;
+                    let xv0 = v128_load(xq_p.add(b * 32) as *const v128);
+                    let xv1 = v128_load(xq_p.add(b * 32 + 16) as *const v128);
+                    #[cfg(not(target_feature = "relaxed-simd"))]
+                    let (x0_lo, x0_hi, x1_lo, x1_hi) = (
+                        i16x8_extend_low_i8x16(xv0),
+                        i16x8_extend_high_i8x16(xv0),
+                        i16x8_extend_low_i8x16(xv1),
+                        i16x8_extend_high_i8x16(xv1),
+                    );
+                    let xsb = *xs_p.add(b);
+                    let xbb = *xb_p.add(b);
+
+                    macro_rules! acc_row {
+                        ($rb:expr, $rs:expr, $a:expr, $m:expr) => {{
+                            let v = v128_load($rb.add(bo) as *const v128);
+                            let qlo = v128_and(v, mask_lo);
+                            let qhi = v128_and(u16x8_shr(v, 4), mask_lo);
+                            let s = *$rs.add(b) * xsb;
+                            #[cfg(target_feature = "relaxed-simd")]
+                            {
+                                let sum_i = i32x4_relaxed_dot_i8x16_i7x16_add(
+                                    xv1,
+                                    qhi,
+                                    i32x4_relaxed_dot_i8x16_i7x16_add(xv0, qlo, zero),
+                                );
+                                $a = f32x4_relaxed_madd(f32x4_convert_i32x4(sum_i), f32x4_splat(s), $a);
+                            }
+                            #[cfg(not(target_feature = "relaxed-simd"))]
+                            {
+                                let d0 = i32x4_dot_i16x8(i16x8_extend_low_u8x16(qlo), x0_lo);
+                                let d1 = i32x4_dot_i16x8(i16x8_extend_high_u8x16(qlo), x0_hi);
+                                let d2 = i32x4_dot_i16x8(i16x8_extend_low_u8x16(qhi), x1_lo);
+                                let d3 = i32x4_dot_i16x8(i16x8_extend_high_u8x16(qhi), x1_hi);
+                                let sum_i = i32x4_add(i32x4_add(d0, d1), i32x4_add(d2, d3));
+                                $a = f32x4_add($a, f32x4_mul(f32x4_convert_i32x4(sum_i), f32x4_splat(s)));
+                            }
+                            $m += xbb * s;
+                        }};
+                    }
+                    acc_row!(rb0, rs0, a0, m0);
+                    acc_row!(rb1, rs1, a1, m1);
+                    acc_row!(rb2, rs2, a2, m2);
+                    acc_row!(rb3, rs3, a3, m3);
+                }
+                let vals = [
+                    hsum_f32x4(a0) - 8.0 * m0,
+                    hsum_f32x4(a1) - 8.0 * m1,
+                    hsum_f32x4(a2) - 8.0 * m2,
+                    hsum_f32x4(a3) - 8.0 * m3,
+                ];
+                for (i, &v) in vals.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_id = (r + i) as u32;
+                    }
+                }
+                r += 4;
+            }
+            while r < rows {
+                let v = dot_row_q4(w_data.add(r * stride_d), w_scales.add(r * bpr), xq_p, xs_p, xb_p, bpr);
+                if v > best_v {
+                    best_v = v;
+                    best_id = r as u32;
+                }
+                r += 1;
+            }
+        }
+        (best_id, best_v)
+    }
+}
+
 fn matvec(store: &Store, t: &TensorInfo, x: &[f32], out: &mut [f32]) {
     let rows = t.rows();
     let cols = t.cols();
     match t.dtype {
         DType::Q4_0 => {
             let (data, scales, _, _, _) = store.q4_0_view(t);
-            for r in 0..rows {
-                out[r] = dot_q4_0_row(data, scales, r, cols, x);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                q4_simd::matvec_q4_0(data, scales, rows, cols, x, out);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                for r in 0..rows {
+                    out[r] = dot_q4_0_row(data, scales, r, cols, x);
+                }
             }
         }
         DType::Q8 => {
@@ -459,11 +759,19 @@ impl Gemma3Engine {
         match self.embed.dtype {
             DType::Q4_0 => {
                 let (data, scales, rows, _, _) = self.store.q4_0_view(&self.embed);
-                for r in 0..rows {
-                    let v = dot_q4_0_row(data, scales, r, cols, hidden);
-                    if v > best_v {
-                        best_v = v;
-                        best_id = r as u32;
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    let (id, v) = q4_simd::argmax_q4_0(data, scales, rows, cols, hidden);
+                    return (id, v);
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                {
+                    for r in 0..rows {
+                        let v = dot_q4_0_row(data, scales, r, cols, hidden);
+                        if v > best_v {
+                            best_v = v;
+                            best_id = r as u32;
+                        }
                     }
                 }
             }
