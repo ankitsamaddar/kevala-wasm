@@ -265,6 +265,21 @@ pub unsafe extern "C" fn kevala_decide(ptr: *const u8, len: usize) -> u32 {
 ///
 /// # Safety
 /// `ptr` must be valid for reads of `len` UTF-8 bytes.
+/// Compiles a Hugging Face `tokenizer.json` UTF-8 slice into the compact `KVLATOK\0` v2 binary
+/// format and writes it to the output buffer (`kevala_out_ptr` / `kevala_out_len`).
+///
+/// # Safety
+/// `ptr` must be valid for reads of `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kevala_compile_tokenizer_v2(ptr: *const u8, len: usize) -> u32 {
+    done((|| {
+        let json = input(ptr, len)?;
+        let tok = kevala::tokenizer::Tokenizer::from_hf_json(json)?;
+        st().out = tok.to_bytes();
+        Ok(())
+    })())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn kevala_generate(ptr: *const u8, len: usize, max_tokens: usize) -> u32 {
     done((|| {

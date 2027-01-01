@@ -112,6 +112,42 @@ struct Scratch {
     xq: Vec<i8>,
     xs: Vec<f32>,
     xb: Vec<f32>,
+    prefill: Option<Box<PrefillScratch>>,
+}
+
+struct PrefillScratch {
+    x4: [Vec<f32>; 4],
+    n4: [Vec<f32>; 4],
+    q4: [Vec<f32>; 4],
+    k4: [Vec<f32>; 4],
+    v4: [Vec<f32>; 4],
+    ao4: [Vec<f32>; 4],
+    p4: [Vec<f32>; 4],
+    g4: [Vec<f32>; 4],
+    u4: [Vec<f32>; 4],
+    xq4: [Vec<i8>; 4],
+    xs4: [Vec<f32>; 4],
+    xb4: [Vec<f32>; 4],
+}
+
+impl PrefillScratch {
+    fn new(h: usize, inter: usize, q_dim: usize, kv_dim: usize, max_bpr: usize) -> Self {
+        let mk_f = |n: usize| [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+        Self {
+            x4: mk_f(h),
+            n4: mk_f(h),
+            q4: mk_f(q_dim),
+            k4: mk_f(kv_dim),
+            v4: mk_f(kv_dim),
+            ao4: mk_f(q_dim),
+            p4: mk_f(h),
+            g4: mk_f(inter),
+            u4: mk_f(inter),
+            xq4: [vec![0i8; max_bpr * 32], vec![0i8; max_bpr * 32], vec![0i8; max_bpr * 32], vec![0i8; max_bpr * 32]],
+            xs4: mk_f(max_bpr),
+            xb4: mk_f(max_bpr),
+        }
+    }
 }
 
 impl Scratch {
@@ -138,6 +174,7 @@ impl Scratch {
             xq: vec![0; max_bpr * 32],
             xs: vec![0.0; max_bpr],
             xb: vec![0.0; max_bpr],
+            prefill: None,
         }
     }
 }
@@ -1509,20 +1546,20 @@ impl Gemma3Engine {
 
         let n_chunks = ids.len() / 4;
         if n_chunks > 0 {
-            let mut x4 = [vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h]];
-            let mut n4 = [vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h]];
-            let mut q4 = [vec![0.0f32; q_dim], vec![0.0f32; q_dim], vec![0.0f32; q_dim], vec![0.0f32; q_dim]];
-            let mut k4 = [vec![0.0f32; kv_dim], vec![0.0f32; kv_dim], vec![0.0f32; kv_dim], vec![0.0f32; kv_dim]];
-            let mut v4 = [vec![0.0f32; kv_dim], vec![0.0f32; kv_dim], vec![0.0f32; kv_dim], vec![0.0f32; kv_dim]];
-            let mut ao4 = [vec![0.0f32; q_dim], vec![0.0f32; q_dim], vec![0.0f32; q_dim], vec![0.0f32; q_dim]];
-            let mut p4 = [vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h], vec![0.0f32; h]];
-            let mut g4 = [vec![0.0f32; inter], vec![0.0f32; inter], vec![0.0f32; inter], vec![0.0f32; inter]];
-            let mut u4 = [vec![0.0f32; inter], vec![0.0f32; inter], vec![0.0f32; inter], vec![0.0f32; inter]];
-            let mut xq4 = [vec![0i8; max_bpr * 32], vec![0i8; max_bpr * 32], vec![0i8; max_bpr * 32], vec![0i8; max_bpr * 32]];
-            let mut xs4 = [vec![0.0f32; max_bpr], vec![0.0f32; max_bpr], vec![0.0f32; max_bpr], vec![0.0f32; max_bpr]];
-            let mut xb4 = [vec![0.0f32; max_bpr], vec![0.0f32; max_bpr], vec![0.0f32; max_bpr], vec![0.0f32; max_bpr]];
-
             let sc = &mut self.scratch;
+            let ps = sc.prefill.get_or_insert_with(|| Box::new(PrefillScratch::new(h, inter, q_dim, kv_dim, max_bpr)));
+            let x4 = &mut ps.x4;
+            let n4 = &mut ps.n4;
+            let q4 = &mut ps.q4;
+            let k4 = &mut ps.k4;
+            let v4 = &mut ps.v4;
+            let ao4 = &mut ps.ao4;
+            let p4 = &mut ps.p4;
+            let g4 = &mut ps.g4;
+            let u4 = &mut ps.u4;
+            let xq4 = &mut ps.xq4;
+            let xs4 = &mut ps.xs4;
+            let xb4 = &mut ps.xb4;
             for c in 0..n_chunks {
                 let base_pos = self.pos;
                 for i in 0..4 {
@@ -1540,15 +1577,15 @@ impl Gemma3Engine {
                     let xsr = [&xs4[0][..bpr_h], &xs4[1][..bpr_h], &xs4[2][..bpr_h], &xs4[3][..bpr_h]];
                     let xbr = [&xb4[0][..bpr_h], &xb4[1][..bpr_h], &xb4[2][..bpr_h], &xb4[3][..bpr_h]];
                     {
-                        let [a, b, c2, d] = &mut q4;
+                        let [a, b, c2, d] = &mut *q4;
                         matvec4_preq(&self.store, &lw.q_proj, nr, xqr, xsr, xbr, [a, b, c2, d]);
                     }
                     {
-                        let [a, b, c2, d] = &mut k4;
+                        let [a, b, c2, d] = &mut *k4;
                         matvec4_preq(&self.store, &lw.k_proj, nr, xqr, xsr, xbr, [a, b, c2, d]);
                     }
                     {
-                        let [a, b, c2, d] = &mut v4;
+                        let [a, b, c2, d] = &mut *v4;
                         matvec4_preq(&self.store, &lw.v_proj, nr, xqr, xsr, xbr, [a, b, c2, d]);
                     }
 
@@ -1617,7 +1654,7 @@ impl Gemma3Engine {
                         let xqr = [&xq4[0][..q_dim], &xq4[1][..q_dim], &xq4[2][..q_dim], &xq4[3][..q_dim]];
                         let xsr = [&xs4[0][..bpr_q], &xs4[1][..bpr_q], &xs4[2][..bpr_q], &xs4[3][..bpr_q]];
                         let xbr = [&xb4[0][..bpr_q], &xb4[1][..bpr_q], &xb4[2][..bpr_q], &xb4[3][..bpr_q]];
-                        let [a, b, c2, d] = &mut p4;
+                        let [a, b, c2, d] = &mut *p4;
                         matvec4_preq(&self.store, &lw.o_proj, aor, xqr, xsr, xbr, [a, b, c2, d]);
                     }
                     let post_attn_ln = self.store.f32s(&lw.post_attn_ln);
@@ -1636,11 +1673,11 @@ impl Gemma3Engine {
                         let xsr = [&xs4[0][..bpr_h], &xs4[1][..bpr_h], &xs4[2][..bpr_h], &xs4[3][..bpr_h]];
                         let xbr = [&xb4[0][..bpr_h], &xb4[1][..bpr_h], &xb4[2][..bpr_h], &xb4[3][..bpr_h]];
                         {
-                            let [a, b, c2, d] = &mut g4;
+                            let [a, b, c2, d] = &mut *g4;
                             matvec4_preq(&self.store, &lw.gate_proj, nr, xqr, xsr, xbr, [a, b, c2, d]);
                         }
                         {
-                            let [a, b, c2, d] = &mut u4;
+                            let [a, b, c2, d] = &mut *u4;
                             matvec4_preq(&self.store, &lw.up_proj, nr, xqr, xsr, xbr, [a, b, c2, d]);
                         }
                     }
@@ -1655,7 +1692,7 @@ impl Gemma3Engine {
                         let xqr = [&xq4[0][..inter], &xq4[1][..inter], &xq4[2][..inter], &xq4[3][..inter]];
                         let xsr = [&xs4[0][..bpr_inter], &xs4[1][..bpr_inter], &xs4[2][..bpr_inter], &xs4[3][..bpr_inter]];
                         let xbr = [&xb4[0][..bpr_inter], &xb4[1][..bpr_inter], &xb4[2][..bpr_inter], &xb4[3][..bpr_inter]];
-                        let [a, b, c2, d] = &mut p4;
+                        let [a, b, c2, d] = &mut *p4;
                         matvec4_preq(&self.store, &lw.down_proj, gr, xqr, xsr, xbr, [a, b, c2, d]);
                     }
                     let post_ff_ln = self.store.f32s(&lw.post_ff_ln);
@@ -1669,7 +1706,8 @@ impl Gemma3Engine {
                 self.pos += 4;
             }
             if n_chunks * 4 == ids.len() {
-                rms_norm_gemma(&x4[3], self.store.f32s(&self.final_norm), eps, &mut self.scratch.out);
+                let ps = sc.prefill.as_ref().unwrap();
+                rms_norm_gemma(&ps.x4[3], self.store.f32s(&self.final_norm), eps, &mut sc.out);
             }
         }
         for &id in &ids[n_chunks * 4..] {
