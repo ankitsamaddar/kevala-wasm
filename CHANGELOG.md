@@ -2,6 +2,25 @@
 
 All notable changes to `kevala-wasm` are documented in this file.
 
+## v0.2.0-wasm (2027-01-01)
+
+### Features
+- feat(gemma3): add q4_0 dtype, gemma3_text causal decoder, and kevala_generate export (`ce80c5d`, ankit)
+- feat(wasm): add Stage 1 static-embedding, retrieval, and fused norm-quantize kernels (`bb61541`, ankit)
+
+### Bug Fixes
+- fix(gemma3): use Tokenizer::from_bytes, propagate decode Result, Value::Float (`69206d1`, ankit)
+
+### Documentation
+- docs: rewrite README, add fork docs, and update repository metadata (`a82aab3`, ankit)
+- docs: add AGENTS.md, CHANGELOG.md, fork README, and tag-only release workflow (`44cf12d`, ankit)
+
+### Maintenance & CI
+- chore: remove upstream docs, benchmarks, demos, and site bloat (`1f553ae`, ankit)
+- ci: remove unused upstream workflows and harden changelog push step (`b02db63`, ankit)
+
+**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.1.0-wasm...v0.2.0-wasm
+
 ## v0.1.0-wasm (2027-01-01)
 
 ### Features
