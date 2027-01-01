@@ -1022,6 +1022,157 @@ mod q_simd {
             }
         }
     }
+    /// Generalized batched Q4_0 matmul (`t_len <= 32`): loads and unpacks each weight block ONCE
+    /// and accumulates across all `t_len` tokens.
+    pub fn matmul_q4_0_batch(
+        data: &[u8],
+        scales: &[f32],
+        rows: usize,
+        cols: usize,
+        t_len: usize,
+        xq: &[i8],
+        xs: &[f32],
+        xb: &[f32],
+        xq_stride: usize,
+        out: &mut [f32],
+        out_stride: usize,
+    ) {
+        let bpr = cols / 32;
+        let stride_d = bpr * 16;
+        let t_len = t_len.min(32);
+        unsafe {
+            let w_data = data.as_ptr();
+            let w_scales = scales.as_ptr();
+            let xq_p = xq.as_ptr();
+            let xs_p = xs.as_ptr();
+            let xb_p = xb.as_ptr();
+            let out_p = out.as_mut_ptr();
+            let mask_lo = u8x16_splat(0x0f);
+            #[cfg(target_feature = "relaxed-simd")]
+            let zero = i32x4_splat(0);
+
+            for r in 0..rows {
+                let rb = w_data.add(r * stride_d);
+                let rs = w_scales.add(r * bpr);
+                let mut acc = [f32x4_splat(0.0); 32];
+                let mut m = [0.0f32; 32];
+
+                for b in 0..bpr {
+                    let v = v128_load(rb.add(b * 16) as *const v128);
+                    let qlo = v128_and(v, mask_lo);
+                    let qhi = v128_and(u16x8_shr(v, 4), mask_lo);
+                    let ws = *rs.add(b);
+                    let off = b * 32;
+                    #[cfg(not(target_feature = "relaxed-simd"))]
+                    let (ql_l, ql_h, qh_l, qh_h) = (
+                        i16x8_extend_low_u8x16(qlo),
+                        i16x8_extend_high_u8x16(qlo),
+                        i16x8_extend_low_u8x16(qhi),
+                        i16x8_extend_high_u8x16(qhi),
+                    );
+
+                    for t in 0..t_len {
+                        let xt = xq_p.add(t * xq_stride + off);
+                        let xv0 = v128_load(xt as *const v128);
+                        let xv1 = v128_load(xt.add(16) as *const v128);
+                        let s = ws * *xs_p.add(t * bpr + b);
+                        #[cfg(target_feature = "relaxed-simd")]
+                        {
+                            let sum_i = i32x4_relaxed_dot_i8x16_i7x16_add(
+                                xv1,
+                                qhi,
+                                i32x4_relaxed_dot_i8x16_i7x16_add(xv0, qlo, zero),
+                            );
+                            acc[t] = f32x4_relaxed_madd(f32x4_convert_i32x4(sum_i), f32x4_splat(s), acc[t]);
+                        }
+                        #[cfg(not(target_feature = "relaxed-simd"))]
+                        {
+                            let d0 = i32x4_dot_i16x8(ql_l, i16x8_extend_low_i8x16(xv0));
+                            let d1 = i32x4_dot_i16x8(ql_h, i16x8_extend_high_i8x16(xv0));
+                            let d2 = i32x4_dot_i16x8(qh_l, i16x8_extend_low_i8x16(xv1));
+                            let d3 = i32x4_dot_i16x8(qh_h, i16x8_extend_high_i8x16(xv1));
+                            let sum_i = i32x4_add(i32x4_add(d0, d1), i32x4_add(d2, d3));
+                            acc[t] = f32x4_add(acc[t], f32x4_mul(f32x4_convert_i32x4(sum_i), f32x4_splat(s)));
+                        }
+                        m[t] += *xb_p.add(t * bpr + b) * s;
+                    }
+                }
+                for t in 0..t_len {
+                    *out_p.add(t * out_stride + r) = hsum_f32x4(acc[t]) - 8.0 * m[t];
+                }
+            }
+        }
+    }
+
+    /// Generalized batched Q8 matmul (`t_len <= 32`): loads and widens each weight block ONCE
+    /// and accumulates across all `t_len` tokens.
+    pub fn matmul_q8_batch(
+        q: &[i8],
+        scales: &[f32],
+        rows: usize,
+        cols: usize,
+        block: usize,
+        t_len: usize,
+        xq: &[i8],
+        xs: &[f32],
+        xq_stride: usize,
+        out: &mut [f32],
+        out_stride: usize,
+    ) {
+        let bpr = cols / 32;
+        let sb_per_row = cols / block;
+        let blk32 = block / 32;
+        let t_len = t_len.min(32);
+        unsafe {
+            let w_data = q.as_ptr();
+            let w_scales = scales.as_ptr();
+            let xq_p = xq.as_ptr();
+            let xs_p = xs.as_ptr();
+            let out_p = out.as_mut_ptr();
+
+            for r in 0..rows {
+                let rb = w_data.add(r * cols);
+                let rs = w_scales.add(r * sb_per_row);
+                let mut acc = [f32x4_splat(0.0); 32];
+
+                for b in 0..bpr {
+                    let off = b * 32;
+                    let w0 = v128_load(rb.add(off) as *const v128);
+                    let w1 = v128_load(rb.add(off + 16) as *const v128);
+                    let ws = *rs.add(b / blk32);
+                    let (w0_l, w0_h, w1_l, w1_h) = (
+                        i16x8_extend_low_i8x16(w0),
+                        i16x8_extend_high_i8x16(w0),
+                        i16x8_extend_low_i8x16(w1),
+                        i16x8_extend_high_i8x16(w1),
+                    );
+                    for t in 0..t_len {
+                        let xt = xq_p.add(t * xq_stride + off);
+                        let xv0 = v128_load(xt as *const v128);
+                        let xv1 = v128_load(xt.add(16) as *const v128);
+                        let d0 = i32x4_dot_i16x8(w0_l, i16x8_extend_low_i8x16(xv0));
+                        let d1 = i32x4_dot_i16x8(w0_h, i16x8_extend_high_i8x16(xv0));
+                        let d2 = i32x4_dot_i16x8(w1_l, i16x8_extend_low_i8x16(xv1));
+                        let d3 = i32x4_dot_i16x8(w1_h, i16x8_extend_high_i8x16(xv1));
+                        let sum_i = i32x4_add(i32x4_add(d0, d1), i32x4_add(d2, d3));
+                        let s = ws * *xs_p.add(t * bpr + b);
+                        #[cfg(target_feature = "relaxed-simd")]
+                        {
+                            acc[t] = f32x4_relaxed_madd(f32x4_convert_i32x4(sum_i), f32x4_splat(s), acc[t]);
+                        }
+                        #[cfg(not(target_feature = "relaxed-simd"))]
+                        {
+                            acc[t] = f32x4_add(acc[t], f32x4_mul(f32x4_convert_i32x4(sum_i), f32x4_splat(s)));
+                        }
+                    }
+                }
+                for t in 0..t_len {
+                    *out_p.add(t * out_stride + r) = hsum_f32x4(acc[t]);
+                }
+            }
+        }
+    }
+
 }
 
 fn matvec_preq(
@@ -1138,6 +1289,73 @@ fn matvec4_preq(
             matvec_preq(store, t, x[1], xq[1], xs[1], xb[1], o1);
             matvec_preq(store, t, x[2], xq[2], xs[2], xb[2], o2);
             matvec_preq(store, t, x[3], xq[3], xs[3], xb[3], o3);
+        }
+    }
+}
+
+fn matmul_batch_preq(
+    store: &Store,
+    t: &TensorInfo,
+    t_len: usize,
+    x: &[f32],
+    xq: &[i8],
+    xs: &[f32],
+    xb: &[f32],
+    out: &mut [f32],
+) {
+    let rows = t.rows();
+    let cols = t.cols();
+    let bpr = cols / 32;
+    match t.dtype {
+        DType::Q4_0 => {
+            let (data, scales, _, _, _) = store.q4_0_view(t);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                let _ = x;
+                q_simd::matmul_q4_0_batch(data, scales, rows, cols, t_len, xq, xs, xb, cols, out, rows);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let _ = (xq, xs, xb, bpr);
+                for ti in 0..t_len {
+                    let xi = &x[ti * cols..(ti + 1) * cols];
+                    let oi = &mut out[ti * rows..(ti + 1) * rows];
+                    for r in 0..rows {
+                        oi[r] = dot_q4_0_row(data, scales, r, cols, xi);
+                    }
+                }
+            }
+        }
+        DType::Q8 => {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if t.block % 32 == 0 {
+                if let crate::kernels::Mat::Q8 { q, scales, block, .. } = store.mat(t) {
+                    let _ = (x, xb, bpr);
+                    q_simd::matmul_q8_batch(q, scales, rows, cols, block, t_len, xq, xs, cols, out, rows);
+                    return;
+                }
+            }
+            let _ = (xq, xs, xb, bpr);
+            for ti in 0..t_len {
+                let xi = &x[ti * cols..(ti + 1) * cols];
+                let oi = &mut out[ti * rows..(ti + 1) * rows];
+                for r in 0..rows {
+                    oi[r] = dot_q8_row(store, t, r, xi);
+                }
+            }
+        }
+        _ => {
+            for ti in 0..t_len {
+                matvec_preq(
+                    store,
+                    t,
+                    &x[ti * cols..(ti + 1) * cols],
+                    &xq[ti * cols..(ti + 1) * cols],
+                    &xs[ti * bpr..(ti + 1) * bpr],
+                    &xb[ti * bpr..(ti + 1) * bpr],
+                    &mut out[ti * rows..(ti + 1) * rows],
+                );
+            }
         }
     }
 }
@@ -1715,12 +1933,225 @@ impl Gemma3Engine {
         }
     }
 
+    /// Prefills prompt token IDs in contiguous chunks of up to 32 tokens per weight load.
+    /// Leaves `self.scratch.out` holding the final normalized hidden state of the last token.
+    pub fn prefill_batch32(&mut self, ids: &[u32]) {
+        const CHUNK: usize = 32;
+        if ids.is_empty() {
+            return;
+        }
+        if ids.len() <= 1 {
+            let _ = self.step_hidden_ref(ids[0]);
+            return;
+        }
+        let h = self.cfg.hidden_size;
+        let inter = self.cfg.intermediate_size;
+        let n_qh = self.cfg.num_attention_heads;
+        let n_kh = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let q_dim = n_qh * hd;
+        let kv_dim = n_kh * hd;
+        let gqa = n_qh / n_kh;
+        let attn_scale = 1.0f32 / self.cfg.query_pre_attn_scalar.sqrt();
+        let eps = self.cfg.rms_norm_eps;
+        let emb_scale = (h as f32).sqrt();
+        let bpr_h = h / 32;
+        let bpr_q = q_dim / 32;
+        let bpr_inter = inter / 32;
+        let max_in = h.max(inter).max(q_dim);
+        let max_bpr = max_in / 32;
+
+        let cap_t = ids.len().min(CHUNK);
+        let mut x = vec![0.0f32; cap_t * h];
+        let mut nbuf = vec![0.0f32; cap_t * h];
+        let mut q = vec![0.0f32; cap_t * q_dim];
+        let mut k = vec![0.0f32; cap_t * kv_dim];
+        let mut v = vec![0.0f32; cap_t * kv_dim];
+        let mut ao = vec![0.0f32; cap_t * q_dim];
+        let mut pbuf = vec![0.0f32; cap_t * h];
+        let mut gbuf = vec![0.0f32; cap_t * inter];
+        let mut ubuf = vec![0.0f32; cap_t * inter];
+        let mut xq = vec![0i8; cap_t * max_in];
+        let mut xs = vec![0.0f32; cap_t * max_bpr];
+        let mut xb = vec![0.0f32; cap_t * max_bpr];
+
+        let sc = &mut self.scratch;
+        let mut start = 0usize;
+        while start < ids.len() {
+            let t_len = (ids.len() - start).min(CHUNK);
+            let base_pos = self.pos;
+            for i in 0..t_len {
+                embed_lookup(&self.store, &self.embed, ids[start + i] as usize, emb_scale, &mut x[i * h..(i + 1) * h]);
+            }
+            for l in 0..self.cfg.num_hidden_layers {
+                let lw = &self.layers[l];
+                let in_ln = self.store.f32s(&lw.input_ln);
+                for i in 0..t_len {
+                    rms_norm_gemma(&x[i * h..(i + 1) * h], in_ln, eps, &mut nbuf[i * h..(i + 1) * h]);
+                    prepare_x(
+                        &nbuf[i * h..(i + 1) * h],
+                        &mut xq[i * h..(i + 1) * h],
+                        &mut xs[i * bpr_h..(i + 1) * bpr_h],
+                        &mut xb[i * bpr_h..(i + 1) * bpr_h],
+                    );
+                }
+                let nr = &nbuf[..t_len * h];
+                let xqr = &xq[..t_len * h];
+                let xsr = &xs[..t_len * bpr_h];
+                let xbr = &xb[..t_len * bpr_h];
+                matmul_batch_preq(&self.store, &lw.q_proj, t_len, nr, xqr, xsr, xbr, &mut q[..t_len * q_dim]);
+                matmul_batch_preq(&self.store, &lw.k_proj, t_len, nr, xqr, xsr, xbr, &mut k[..t_len * kv_dim]);
+                matmul_batch_preq(&self.store, &lw.v_proj, t_len, nr, xqr, xsr, xbr, &mut v[..t_len * kv_dim]);
+
+                let qn = self.store.f32s(&lw.q_norm);
+                let kn = self.store.f32s(&lw.k_norm);
+                let freqs = if self.cfg.is_sliding[l] {
+                    &self.inv_freq_local
+                } else {
+                    &self.inv_freq_global
+                };
+
+                for i in 0..t_len {
+                    let pos = base_pos + i;
+                    let qi = &mut q[i * q_dim..(i + 1) * q_dim];
+                    for qh in 0..n_qh {
+                        let s = &mut qi[qh * hd..(qh + 1) * hd];
+                        rms_norm_gemma(s, qn, eps, &mut sc.tmp_hd);
+                        s.copy_from_slice(&sc.tmp_hd);
+                        apply_rope(s, hd, pos, freqs);
+                    }
+                    let ki = &mut k[i * kv_dim..(i + 1) * kv_dim];
+                    for kh in 0..n_kh {
+                        let s = &mut ki[kh * hd..(kh + 1) * hd];
+                        rms_norm_gemma(s, kn, eps, &mut sc.tmp_hd);
+                        s.copy_from_slice(&sc.tmp_hd);
+                        apply_rope(s, hd, pos, freqs);
+                    }
+                    self.k_cache[l].extend_from_slice(ki);
+                    self.v_cache[l].extend_from_slice(&v[i * kv_dim..(i + 1) * kv_dim]);
+
+                    let total_t = self.k_cache[l].len() / kv_dim;
+                    let start_t = if self.cfg.is_sliding[l] && total_t > self.cfg.sliding_window {
+                        total_t - self.cfg.sliding_window
+                    } else {
+                        0
+                    };
+                    let aoi = &mut ao[i * q_dim..(i + 1) * q_dim];
+                    aoi.fill(0.0);
+                    for qh in 0..n_qh {
+                        let kh = qh / gqa;
+                        let qs = &qi[qh * hd..(qh + 1) * hd];
+                        sc.scores.clear();
+                        let mut max_s = f32::NEG_INFINITY;
+                        for t in start_t..total_t {
+                            let ks = &self.k_cache[l][t * kv_dim + kh * hd..t * kv_dim + (kh + 1) * hd];
+                            let score = dot_f32_slice(qs, ks) * attn_scale;
+                            if score > max_s {
+                                max_s = score;
+                            }
+                            sc.scores.push(score);
+                        }
+                        let mut sum_e = 0.0f32;
+                        for s in &mut sc.scores {
+                            *s = (*s - max_s).exp();
+                            sum_e += *s;
+                        }
+                        let inv_e = 1.0 / sum_e;
+                        let aoh = &mut aoi[qh * hd..(qh + 1) * hd];
+                        for (idx, t) in (start_t..total_t).enumerate() {
+                            let p = sc.scores[idx] * inv_e;
+                            let vs = &self.v_cache[l][t * kv_dim + kh * hd..t * kv_dim + (kh + 1) * hd];
+                            axpy_f32_slice(aoh, p, vs);
+                        }
+                    }
+                    prepare_x(
+                        aoi,
+                        &mut xq[i * q_dim..(i + 1) * q_dim],
+                        &mut xs[i * bpr_q..(i + 1) * bpr_q],
+                        &mut xb[i * bpr_q..(i + 1) * bpr_q],
+                    );
+                }
+                matmul_batch_preq(
+                    &self.store,
+                    &lw.o_proj,
+                    t_len,
+                    &ao[..t_len * q_dim],
+                    &xq[..t_len * q_dim],
+                    &xs[..t_len * bpr_q],
+                    &xb[..t_len * bpr_q],
+                    &mut pbuf[..t_len * h],
+                );
+                let post_attn_ln = self.store.f32s(&lw.post_attn_ln);
+                let pre_ff_ln = self.store.f32s(&lw.pre_ff_ln);
+                for i in 0..t_len {
+                    let xi = &mut x[i * h..(i + 1) * h];
+                    let ni = &mut nbuf[i * h..(i + 1) * h];
+                    rms_norm_gemma(&pbuf[i * h..(i + 1) * h], post_attn_ln, eps, ni);
+                    for j in 0..h {
+                        xi[j] += ni[j];
+                    }
+                    rms_norm_gemma(xi, pre_ff_ln, eps, ni);
+                    prepare_x(
+                        ni,
+                        &mut xq[i * h..(i + 1) * h],
+                        &mut xs[i * bpr_h..(i + 1) * bpr_h],
+                        &mut xb[i * bpr_h..(i + 1) * bpr_h],
+                    );
+                }
+                let nr = &nbuf[..t_len * h];
+                let xqr = &xq[..t_len * h];
+                let xsr = &xs[..t_len * bpr_h];
+                let xbr = &xb[..t_len * bpr_h];
+                matmul_batch_preq(&self.store, &lw.gate_proj, t_len, nr, xqr, xsr, xbr, &mut gbuf[..t_len * inter]);
+                matmul_batch_preq(&self.store, &lw.up_proj, t_len, nr, xqr, xsr, xbr, &mut ubuf[..t_len * inter]);
+                for i in 0..t_len {
+                    let gi = &mut gbuf[i * inter..(i + 1) * inter];
+                    let ui = &ubuf[i * inter..(i + 1) * inter];
+                    for j in 0..inter {
+                        gi[j] = gelu_pytorch_tanh(gi[j]) * ui[j];
+                    }
+                    prepare_x(
+                        gi,
+                        &mut xq[i * inter..(i + 1) * inter],
+                        &mut xs[i * bpr_inter..(i + 1) * bpr_inter],
+                        &mut xb[i * bpr_inter..(i + 1) * bpr_inter],
+                    );
+                }
+                matmul_batch_preq(
+                    &self.store,
+                    &lw.down_proj,
+                    t_len,
+                    &gbuf[..t_len * inter],
+                    &xq[..t_len * inter],
+                    &xs[..t_len * bpr_inter],
+                    &xb[..t_len * bpr_inter],
+                    &mut pbuf[..t_len * h],
+                );
+                let post_ff_ln = self.store.f32s(&lw.post_ff_ln);
+                for i in 0..t_len {
+                    let xi = &mut x[i * h..(i + 1) * h];
+                    let ni = &mut nbuf[i * h..(i + 1) * h];
+                    rms_norm_gemma(&pbuf[i * h..(i + 1) * h], post_ff_ln, eps, ni);
+                    for j in 0..h {
+                        xi[j] += ni[j];
+                    }
+                }
+            }
+            self.pos += t_len;
+            start += t_len;
+            if start == ids.len() {
+                let last = &x[(t_len - 1) * h..t_len * h];
+                rms_norm_gemma(last, self.store.f32s(&self.final_norm), eps, &mut sc.out);
+            }
+        }
+    }
+
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<(String, usize, usize), String> {
         self.reset_cache();
         let mut ids = vec![self.cfg.bos_token_id];
         ids.extend(self.tok.encode(prompt));
         let prompt_len = ids.len();
-        self.prefill_batch4(&ids);
+        self.prefill_batch32(&ids);
         let mut gen_ids = Vec::with_capacity(max_tokens);
         for _ in 0..max_tokens {
             let (next_id, _) = self.argmax_lm_head_scratch();
@@ -1755,7 +2186,7 @@ impl Model for Gemma3Engine {
             self.reset_cache();
             let mut ids = vec![self.cfg.bos_token_id];
             ids.extend(self.tok.encode(text));
-            self.prefill_batch4(&ids);
+            self.prefill_batch32(&ids);
             let (next_id, _) = self.argmax_lm_head_scratch();
             let next_ids = [next_id];
             let decoded = self.tok.decode(&next_ids)?;
