@@ -1,0 +1,52 @@
+name: Build kevala WASM Multi-Threaded (opt-in nightly)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-wasm-mt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust nightly & rust-src
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup target add wasm32-unknown-unknown --toolchain nightly
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-wasm-mt-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build shared-memory simd128 MT (.wasm)
+        env:
+          RUSTFLAGS: >-
+            -C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals
+            -C link-arg=--shared-memory
+            -C link-arg=--import-memory
+            -C link-arg=--max-memory=2147483648
+            -C link-arg=--export=__stack_pointer
+        run: |
+          mkdir -p dist-mt
+          cargo +nightly build --release --target wasm32-unknown-unknown \
+            -Z build-std=panic_abort,std \
+            -p kevala-wasm
+          cp target/wasm32-unknown-unknown/release/kevala_wasm.wasm dist-mt/kevala_wasm_mt_s128.wasm
+          cp js/thread.js dist-mt/
+          cp js/sw.js dist-mt/
+          sha256sum dist-mt/* > dist-mt/SHA256SUMS.txt
+          ls -lh dist-mt/
+
+      - name: Upload MT artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: kevala-wasm-mt
+          path: dist-mt/
