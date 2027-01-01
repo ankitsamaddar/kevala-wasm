@@ -1,8 +1,10 @@
 <h1 align="center">kevala-wasm</h1>
 
-<p align="center"><b>Offline CPU-only WebView/WASM fork of <a href="https://github.com/bvolpato/kevala">bvolpato/kevala</a> with <code>relaxed-simd</code> Q4_0 kernels and multi-threading by default (<code>COOP</code>/<code>COEP</code>).</b></p>
+<p align="center"><b>Offline CPU-only WebView/WASM fork of <a href="https://github.com/bvolpato/kevala">bvolpato/kevala</a> with <code>relaxed-simd</code> Q4_0 kernels, Stage 1 static-embedding retrieval, and multi-threading by default (<code>COOP</code>/<code>COEP</code>).</b></p>
 
 <p align="center">
+  <a href="https://huggingface.co/ankitsamaddar/kevala-wasm-packs">Model Packs (HF)</a> ·
+  <a href="docs/pipeline-3stage.md">3-Stage Pipeline</a> ·
   <a href="docs/q4-kernels.md">Q4_0 Kernels</a> ·
   <a href="docs/multithreading-runtime.md">Multi-Threading Runtime</a> ·
   <a href="AGENTS.md">AGENTS.md</a> ·
@@ -18,11 +20,28 @@
   - `kevala_wasm_rs.wasm` (`+simd128,+relaxed-simd`) — uses `i32x4_relaxed_dot_i8x16_i7x16_add` and `f32x4_relaxed_madd`.
   - `kevala_wasm_s128.wasm` (`+simd128`) — portable fallback using `i32x4_dot_i16x8`.
 - **Multi-threading by default:** `js/sw.js` injects `COOP`/`COEP`/`CORP` headers for `SharedArrayBuffer` with a one-time reload, paired with `js/thread.js` (persistent worker pool) and `js/kevala-llmos-runtime.js`. Falls back automatically to single-threaded `relaxed-simd` when `crossOriginIsolated === false`.
+- **Stage 1 static-embedding & retrieval kernels (`crates/kevala-wasm/src/static_embed.rs`):**
+  - `kevala_embed_q8_mean_l2` — block-32 symmetric `q8` lookup + mean-pool + L2 norm (`potion-base-8m-q8.kevala`).
+  - `kevala_embed_i8_mean_l2` — lossless `int8` lookup + exact `i32` accumulation + L2 norm (`blink-multilingual-64m-int8.kevala`).
+  - `kevala_batch_cosine_f32` / `kevala_batch_dot_i8` — 4-row unrolled corpus scorers (`10,000 × 256` in `0.159 ms` `int8` / `0.354 ms` `f32`).
+  - `kevala_top_k_f32` — zero-allocation in-WASM partial top-K selection.
+  - `kevala_norm_quantize_i8` — fused RMSNorm + block-32 `int8` activation quantization with block-sum `xb`.
 - **Q4_0 kernels (`crates/kevala-wasm/src/q4_relaxed.rs`):**
   - `kevala_q4_matvec` — 4-row deferred-hsum decode matvec.
   - `kevala_q4_prefill_4tok` — 4-token tiled prefill kernel.
   - `kevala_q4_classify_rows` — partial `lm_head` scoring for 2–16 target rows.
   - `kevala_q4_has_relaxed_simd` — compile-time feature flag query (`1` or `0`).
+
+## Model Packs
+
+Pre-converted `.kevala` packs (with `.manifest.json` metadata and `SHA256SUMS.txt`) are hosted on Hugging Face at [`ankitsamaddar/kevala-wasm-packs`](https://huggingface.co/ankitsamaddar/kevala-wasm-packs):
+
+| Stage | Primary Pack | Size | Role |
+|---|---|---:|---|
+| **Stage 1** | `potion-base-8m-q8.kevala` | 8.76 MiB | English static embeddings (`29,528 × 256`, block-32 `q8`) |
+| **Stage 1** | `blink-multilingual-64m-int8.kevala` | 72.14 MiB | Multilingual static embeddings (`250,000 × 256`, lossless `int8`) |
+| **Stage 2** | `vela3.1-pico-150m-q8.kevala` | 169.78 MiB | Reranker / decision model (`crivo-150m-q8` & `crivo-68m-q8` also available) |
+| **Stage 3** | `gemma3-270m-q4_0.kevala` | 160.02 MiB | Generative / RAG model (`lfm25-350m-q4km` & Q8 baselines also available) |
 
 ## Android 15 WebView Benchmarks (`gemma3-270m-q4_0`, 160 MiB cold DRAM, 1T)
 
@@ -34,17 +53,17 @@ Measured on Android 15 WebView (8-core CPU, `crossOriginIsolated: false`, `relax
 | `relaxed-simd` | **38.56 ms (25.9 tok/s)** | **42.50 ms (23.5 tok/s)** | **101.1 tok/s** | **1.2 µs** |
 | `relaxed-simd` (fused loop) | 14.37 ms layers + 20.70 ms `lm_head` | **35.07 ms (28.5 tok/s)** | — | **1.00 µs** |
 
-Parity delta between `simd128` and `relaxed-simd`: `1.16e-6`.
+Parity delta between `simd128` and `relaxed-simd`: `1.16e-6`. Full Stage 1, 2, and 3 benchmarks are in [docs/pipeline-3stage.md](docs/pipeline-3stage.md).
 
 ## Repository Layout
 
 | Path | Description |
 |---|---|
 | `crates/kevala/` | Core dependency-free Rust inference engine |
-| `crates/kevala-wasm/` | WebAssembly cdylib exports including `src/q4_relaxed.rs` |
+| `crates/kevala-wasm/` | WebAssembly cdylib exports including `src/q4_relaxed.rs` and `src/static_embed.rs` |
 | `crates/kevala-cli/` | Native CLI crate |
 | `js/` | Browser ES modules, `sw.js`, `thread.js`, and `kevala-llmos-runtime.js` |
-| `docs/` | Fork documentation (`q4-kernels.md`, `multithreading-runtime.md`) |
+| `docs/` | Fork documentation (`pipeline-3stage.md`, `q4-kernels.md`, `multithreading-runtime.md`) |
 | `scripts/`, `tools/`, `tests/` | Build helpers, validation scripts, and tests |
 | `.github/workflows/build-wasm.yml` | Tag-triggered (`v*`) WASM build and changelog workflow |
 
@@ -62,6 +81,7 @@ RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" \
 
 ## Documentation
 
+- [3-Stage Offline Pipeline & Benchmarks](docs/pipeline-3stage.md)
 - [Q4_0 WASM Kernels & Benchmarks](docs/q4-kernels.md)
 - [Multi-Threading Runtime & Fallback](docs/multithreading-runtime.md)
 - [Repository Agent Guide (`AGENTS.md`)](AGENTS.md)
