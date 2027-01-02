@@ -2,6 +2,17 @@
 
 All notable changes to `kevala-wasm` are documented in this file.
 
+## v0.2.10-wasm (2027-01-02)
+
+### Performance
+- perf(mt): tune WORKER_SPIN_ITERS to 1024 to reduce SMT contention (`d85eaef`, ankit)
+- perf(mt): adaptive worker spin-wait, 16-row chunks, and Chrome MT loader fix (`b8dc03e`, ankit)
+
+### Documentation
+- docs: update CHANGELOG.md for v0.2.9-wasm (`5926fac`, github-actions[bot])
+
+**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.2.9-wasm...v0.2.10-wasm
+
 ## v0.2.9-wasm (2027-01-02)
 
 ### Features
