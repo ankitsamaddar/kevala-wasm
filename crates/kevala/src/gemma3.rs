@@ -251,13 +251,58 @@ fn gelu_pytorch_tanh(x: f32) -> f32 {
 
 #[inline]
 fn rms_norm_gemma(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
-    let mut sq = 0.0f32;
-    for &v in x {
-        sq += v * v;
+    let n = x.len();
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let mut acc = f32x4_splat(0.0);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let vx = v128_load(x.as_ptr().add(i) as *const v128);
+            #[cfg(target_feature = "relaxed-simd")]
+            {
+                acc = f32x4_relaxed_madd(vx, vx, acc);
+            }
+            #[cfg(not(target_feature = "relaxed-simd"))]
+            {
+                acc = f32x4_add(acc, f32x4_mul(vx, vx));
+            }
+            i += 4;
+        }
+        let shuf = i32x4_shuffle::<2, 3, 0, 1>(acc, acc);
+        let s2 = f32x4_add(acc, shuf);
+        let shuf2 = i32x4_shuffle::<1, 0, 3, 2>(s2, s2);
+        let mut sq = f32x4_extract_lane::<0>(f32x4_add(s2, shuf2));
+        while i < n {
+            sq += x[i] * x[i];
+            i += 1;
+        }
+        let inv = 1.0f32 / (sq / n as f32 + eps).sqrt();
+        let vinv = f32x4_splat(inv);
+        let vone = f32x4_splat(1.0);
+        let mut j = 0usize;
+        while j + 4 <= n {
+            let vx = v128_load(x.as_ptr().add(j) as *const v128);
+            let vw = v128_load(w.as_ptr().add(j) as *const v128);
+            let res = f32x4_mul(f32x4_mul(vx, vinv), f32x4_add(vone, vw));
+            v128_store(out.as_mut_ptr().add(j) as *mut v128, res);
+            j += 4;
+        }
+        while j < n {
+            out[j] = x[j] * inv * (1.0 + w[j]);
+            j += 1;
+        }
     }
-    let inv = 1.0f32 / (sq / x.len() as f32 + eps).sqrt();
-    for i in 0..x.len() {
-        out[i] = x[i] * inv * (1.0 + w[i]);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut sq = 0.0f32;
+        for &v in x {
+            sq += v * v;
+        }
+        let inv = 1.0f32 / (sq / n as f32 + eps).sqrt();
+        for i in 0..n {
+            out[i] = x[i] * inv * (1.0 + w[i]);
+        }
     }
 }
 
@@ -267,6 +312,19 @@ fn apply_rope(v: &mut [f32], head_dim: usize, pos: usize, inv_freq: &[f32]) {
     for i in 0..half {
         let ang = pos as f32 * inv_freq[i];
         let (s, c) = ang.sin_cos();
+        let x0 = v[i];
+        let x1 = v[i + half];
+        v[i] = x0 * c - x1 * s;
+        v[i + half] = x1 * c + x0 * s;
+    }
+}
+
+#[inline]
+fn apply_rope_cached(v: &mut [f32], head_dim: usize, cos: &[f32], sin: &[f32]) {
+    let half = head_dim / 2;
+    for i in 0..half {
+        let s = sin[i];
+        let c = cos[i];
         let x0 = v[i];
         let x1 = v[i + half];
         v[i] = x0 * c - x1 * s;
@@ -1767,17 +1825,37 @@ impl Gemma3Engine {
                 &self.inv_freq_global
             };
 
+            let half = hd / 2;
+            let use_cached_rope = half <= 256;
+            let mut rope_cos = [0.0f32; 256];
+            let mut rope_sin = [0.0f32; 256];
+            if use_cached_rope {
+                let pf = pos as f32;
+                for i in 0..half {
+                    let (s, c) = (pf * freqs[i]).sin_cos();
+                    rope_sin[i] = s;
+                    rope_cos[i] = c;
+                }
+            }
             for qh in 0..n_qh {
                 let s = &mut sc.q[qh * hd..(qh + 1) * hd];
                 rms_norm_gemma(s, qn, eps, &mut sc.tmp_hd);
                 s.copy_from_slice(&sc.tmp_hd);
-                apply_rope(s, hd, pos, freqs);
+                if use_cached_rope {
+                    apply_rope_cached(s, hd, &rope_cos[..half], &rope_sin[..half]);
+                } else {
+                    apply_rope(s, hd, pos, freqs);
+                }
             }
             for kh in 0..n_kh {
                 let s = &mut sc.k[kh * hd..(kh + 1) * hd];
                 rms_norm_gemma(s, kn, eps, &mut sc.tmp_hd);
                 s.copy_from_slice(&sc.tmp_hd);
-                apply_rope(s, hd, pos, freqs);
+                if use_cached_rope {
+                    apply_rope_cached(s, hd, &rope_cos[..half], &rope_sin[..half]);
+                } else {
+                    apply_rope(s, hd, pos, freqs);
+                }
             }
 
             self.k_cache[l].extend_from_slice(&sc.k);
@@ -1790,30 +1868,59 @@ impl Gemma3Engine {
             };
 
             sc.attn_out.fill(0.0);
-            for qh in 0..n_qh {
-                let kh = qh / gqa;
-                let qs = &sc.q[qh * hd..(qh + 1) * hd];
-                sc.scores.clear();
-                let mut max_s = f32::NEG_INFINITY;
-                for t in start_t..total_t {
-                    let ks = &self.k_cache[l][t * kv_dim + kh * hd..t * kv_dim + (kh + 1) * hd];
-                    let score = dot_f32_slice(qs, ks) * attn_scale;
-                    if score > max_s {
-                        max_s = score;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+            let use_mt_attn = {
+                let nw = crate::mt::active_workers();
+                nw > 0 && n_qh > 1 && (total_t - start_t) >= 64
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics")))]
+            let use_mt_attn = false;
+            if use_mt_attn {
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+                {
+                    use core::sync::atomic::Ordering;
+                    let nw = crate::mt::active_workers();
+                    let t = &crate::mt::TASK;
+                    t.kind.store(crate::mt::JOB_ATTN, Ordering::Relaxed);
+                    t.rows.store(n_qh, Ordering::Relaxed);
+                    t.cols.store(hd, Ordering::Relaxed);
+                    t.block.store(gqa, Ordering::Relaxed);
+                    t.t_len.store(total_t, Ordering::Relaxed);
+                    t.stride.store(start_t, Ordering::Relaxed);
+                    t.out_stride.store(kv_dim, Ordering::Relaxed);
+                    t.w_data.store(self.k_cache[l].as_ptr() as usize, Ordering::Relaxed);
+                    t.w_scales.store(self.v_cache[l].as_ptr() as usize, Ordering::Relaxed);
+                    t.xq.store(sc.q.as_ptr() as usize, Ordering::Relaxed);
+                    t.xs.store(attn_scale.to_bits() as usize, Ordering::Relaxed);
+                    t.out.store(sc.attn_out.as_mut_ptr() as usize, Ordering::Relaxed);
+                    crate::mt::dispatch_attn_and_wait(nw, &mut sc.scores);
+                }
+            } else {
+                for qh in 0..n_qh {
+                    let kh = qh / gqa;
+                    let qs = &sc.q[qh * hd..(qh + 1) * hd];
+                    sc.scores.clear();
+                    let mut max_s = f32::NEG_INFINITY;
+                    for t in start_t..total_t {
+                        let ks = &self.k_cache[l][t * kv_dim + kh * hd..t * kv_dim + (kh + 1) * hd];
+                        let score = dot_f32_slice(qs, ks) * attn_scale;
+                        if score > max_s {
+                            max_s = score;
+                        }
+                        sc.scores.push(score);
                     }
-                    sc.scores.push(score);
-                }
-                let mut sum_e = 0.0f32;
-                for s in &mut sc.scores {
-                    *s = (*s - max_s).exp();
-                    sum_e += *s;
-                }
-                let inv_e = 1.0 / sum_e;
-                let ao = &mut sc.attn_out[qh * hd..(qh + 1) * hd];
-                for (idx, t) in (start_t..total_t).enumerate() {
-                    let p = sc.scores[idx] * inv_e;
-                    let vs = &self.v_cache[l][t * kv_dim + kh * hd..t * kv_dim + (kh + 1) * hd];
-                    axpy_f32_slice(ao, p, vs);
+                    let mut sum_e = 0.0f32;
+                    for s in &mut sc.scores {
+                        *s = (*s - max_s).exp();
+                        sum_e += *s;
+                    }
+                    let inv_e = 1.0 / sum_e;
+                    let ao = &mut sc.attn_out[qh * hd..(qh + 1) * hd];
+                    for (idx, t) in (start_t..total_t).enumerate() {
+                        let p = sc.scores[idx] * inv_e;
+                        let vs = &self.v_cache[l][t * kv_dim + kh * hd..t * kv_dim + (kh + 1) * hd];
+                        axpy_f32_slice(ao, p, vs);
+                    }
                 }
             }
 
@@ -2675,6 +2782,57 @@ pub fn mt_exec_job(tid: usize, n_total: usize) {
             _ => {}
         }
     }
+}
+
+pub fn mt_exec_attn(scores: &mut Vec<f32>) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+    unsafe {
+        use core::sync::atomic::Ordering;
+        let t = &crate::mt::TASK;
+        let n_qh = t.rows.load(Ordering::Relaxed);
+        let hd = t.cols.load(Ordering::Relaxed);
+        let gqa = t.block.load(Ordering::Relaxed);
+        let total_t = t.t_len.load(Ordering::Relaxed);
+        let start_t = t.stride.load(Ordering::Relaxed);
+        let kv_dim = t.out_stride.load(Ordering::Relaxed);
+        let k_cache = core::slice::from_raw_parts(t.w_data.load(Ordering::Relaxed) as *const f32, total_t * kv_dim);
+        let v_cache = core::slice::from_raw_parts(t.w_scales.load(Ordering::Relaxed) as *const f32, total_t * kv_dim);
+        let q = core::slice::from_raw_parts(t.xq.load(Ordering::Relaxed) as *const f32, n_qh * hd);
+        let attn_scale = f32::from_bits(t.xs.load(Ordering::Relaxed) as u32);
+        let out_ptr = t.out.load(Ordering::Relaxed) as *mut f32;
+        loop {
+            let qh = t.next_row.fetch_add(1, Ordering::Relaxed);
+            if qh >= n_qh {
+                break;
+            }
+            let kh = qh / gqa;
+            let qs = &q[qh * hd..(qh + 1) * hd];
+            scores.clear();
+            let mut max_s = f32::NEG_INFINITY;
+            for ti in start_t..total_t {
+                let ks = &k_cache[ti * kv_dim + kh * hd..ti * kv_dim + (kh + 1) * hd];
+                let score = dot_f32_slice(qs, ks) * attn_scale;
+                if score > max_s {
+                    max_s = score;
+                }
+                scores.push(score);
+            }
+            let mut sum_e = 0.0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - max_s).exp();
+                sum_e += *s;
+            }
+            let inv_e = 1.0 / sum_e;
+            let ao = core::slice::from_raw_parts_mut(out_ptr.add(qh * hd), hd);
+            for (idx, ti) in (start_t..total_t).enumerate() {
+                let p = scores[idx] * inv_e;
+                let vs = &v_cache[ti * kv_dim + kh * hd..ti * kv_dim + (kh + 1) * hd];
+                axpy_f32_slice(ao, p, vs);
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics")))]
+    let _ = scores;
 }
 
 fn matvec_multi_preq(

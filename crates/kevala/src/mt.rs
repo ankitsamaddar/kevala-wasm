@@ -24,6 +24,7 @@ pub const JOB_Q8_ARGMAX: u32 = 6;
 pub const JOB_KERNELS_Q8: u32 = 7;
 pub const JOB_MULTI_MATVEC: u32 = 8;
 pub const JOB_MULTI_BATCH: u32 = 9;
+pub const JOB_ATTN: u32 = 10;
 
 #[repr(C, align(64))]
 pub struct Task {
@@ -178,6 +179,7 @@ pub fn worker_loop() {
         }
         let mut seen = TASK.epoch.load(Ordering::Acquire);
         let mut panel: Vec<f32> = Vec::new();
+        let mut scores: Vec<f32> = Vec::new();
         let mut spins = 0u32;
         const WORKER_SPIN_ITERS: u32 = 1024;
         TASK.workers_parked.fetch_add(1, Ordering::Release);
@@ -206,10 +208,10 @@ pub fn worker_loop() {
             let n_workers = TASK.num_workers.load(Ordering::Relaxed).min((MAX_THREADS - 1) as u32);
             let n_total = (n_workers as usize) + 1;
             if tid < n_total {
-                if TASK.kind.load(Ordering::Relaxed) == JOB_KERNELS_Q8 {
-                    crate::kernels::mt_exec_q8(tid, n_total, &mut panel);
-                } else {
-                    crate::gemma3::mt_exec_job(tid, n_total);
+                match TASK.kind.load(Ordering::Relaxed) {
+                    JOB_KERNELS_Q8 => crate::kernels::mt_exec_q8(tid, n_total, &mut panel),
+                    JOB_ATTN => crate::gemma3::mt_exec_attn(&mut scores),
+                    _ => crate::gemma3::mt_exec_job(tid, n_total),
                 }
                 TASK.done.fetch_add(1, Ordering::AcqRel);
             }
@@ -244,6 +246,20 @@ pub fn dispatch_kernels_q8_and_wait(n_workers: u32, panel: &mut Vec<f32>) {
         core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
     }
     crate::kernels::mt_exec_q8(0, n_total, panel);
+    while TASK.done.load(Ordering::Acquire) < n_workers {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub fn dispatch_attn_and_wait(n_workers: u32, scores: &mut Vec<f32>) {
+    TASK.done.store(0, Ordering::Relaxed);
+    TASK.next_row.store(0, Ordering::Relaxed);
+    TASK.epoch.fetch_add(1, Ordering::Release);
+    unsafe {
+        core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
+    }
+    crate::gemma3::mt_exec_attn(scores);
     while TASK.done.load(Ordering::Acquire) < n_workers {
         core::hint::spin_loop();
     }
