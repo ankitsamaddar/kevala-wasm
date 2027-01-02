@@ -2,6 +2,20 @@
 
 All notable changes to `kevala-wasm` are documented in this file.
 
+## v0.2.9-wasm (2027-01-02)
+
+### Features
+- feat(mt): direct int8 Q8 kernel for Class 2, fix JS MT loader, publish MT in releases (`eb268b4`, ankit)
+
+### Performance
+- perf(mt): fuse QKV and gate+up barriers in Gemma 3 decode and prefill (`0acd680`, ankit)
+- perf(mt): keep faster dequant_panel + micro_4x4 path for Class 2 Mat::Q8 (`335a358`, ankit)
+
+### Documentation
+- docs: update CHANGELOG.md for v0.2.8-wasm (`a7875a2`, github-actions[bot])
+
+**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.2.8-wasm...v0.2.9-wasm
+
 ## v0.2.8-wasm (2027-01-02)
 
 ### Features
