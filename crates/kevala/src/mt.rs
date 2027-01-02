@@ -204,6 +204,9 @@ pub fn dispatch_kernels_q8_and_wait(n_workers: u32, panel: &mut Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn row_range_covers_all_rows_disjoint_and_aligned() {
@@ -229,6 +232,7 @@ mod tests {
 
     #[test]
     fn set_workers_clamps_to_max_threads() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_workers(0);
         assert_eq!(TASK.num_workers.load(Ordering::Relaxed), 0);
         set_workers(3);
@@ -240,6 +244,7 @@ mod tests {
 
     #[test]
     fn shutdown_sets_flag_and_set_workers_clears_it() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shutdown();
         assert_eq!(TASK.shutdown.load(Ordering::Acquire), 1);
         set_workers(0);
@@ -248,6 +253,7 @@ mod tests {
 
     #[test]
     fn active_workers_is_zero_on_non_atomic_host() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_workers(3);
         assert_eq!(worker_count(), 0);
         assert_eq!(active_workers(), 0);

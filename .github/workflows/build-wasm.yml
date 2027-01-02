@@ -25,7 +25,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Rust unit tests (kevala)
-        run: cargo test -p kevala --lib -- --test-threads=1
+        run: cargo test -p kevala --lib
 
       - name: Build simd128 fallback (.wasm)
         run: |

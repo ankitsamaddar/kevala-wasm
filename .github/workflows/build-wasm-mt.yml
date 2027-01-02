@@ -27,7 +27,7 @@ jobs:
           key: ${{ runner.os }}-cargo-wasm-mt-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run Rust unit tests (kevala)
-        run: cargo +nightly test -p kevala --lib -- --test-threads=1
+        run: cargo +nightly test -p kevala --lib
 
       - name: Build shared-memory simd128 MT (.wasm)
         env:
@@ -61,6 +61,15 @@ jobs:
           cp js/sw.js dist-mt/
           sha256sum dist-mt/* > dist-mt/SHA256SUMS.txt
           ls -lh dist-mt/
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Node MT smoke test (worker_threads)
+        run: node scripts/smoke-mt.cjs dist-mt
 
       - name: Upload MT artifact
         uses: actions/upload-artifact@v6
