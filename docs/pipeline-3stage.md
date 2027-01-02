@@ -63,3 +63,31 @@ Full 18-layer decoder + Q/K RMSNorm + dual RoPE + sliding-window/global causal G
 | `kevala_batch_cosine_f32` | 10.24 MB | 0.354 ms | 28.96 GB/s |
 | `kevala_batch_dot_i8` | 2.56 MB | **0.159 ms** | 16.12 GB/s (**2.23×** faster) |
 | `kevala_top_k_f32` (`top 8`) | 40 KB | **15.58 µs** | — |
+
+## 32K Long-Context Gemma 3 Progression (`gemma3-270m-q4_0.kevala`, `kevala_wasm_mt_rs.wasm`, `4T`)
+
+All runs below use `mem_loaded = 223.3 MiB`. Windows Node 24 and Linux WSL2 Debian (Node `v22.14.0`) ran on an `Intel Core i3-7020U` (`2C/4T`); Android Chrome (`159`) ran over USB on an `8`-core `2+6 big.LITTLE` phone (`5.5 GiB` RAM).
+
+### Optimization Progression on Windows Node 24 (`4T`)
+
+| Commit / Feature | `2K` (`~2,045` tok) | `8K` (`8,165` tok) | `16K` (`16,325` tok) | `32K` (`32,645` tok) | `32K` Peak RAM |
+|---|---:|---:|---:|---:|---:|
+| `e8c552f` (sliding cap + RoPE dedup, 1T attn) | 62.2 s (33.09 tok/s) | — | — | — | — |
+| `5f703b2` (`JOB_PREFILL_ATTN`, `TILE=64`, prefix reuse) | 28.1 s (73.17 tok/s) | 133.4 s (61.22 tok/s) | 316.3 s (51.63 tok/s) | — | — |
+| `e1948ff` (fused `simd128` `dot/axpy_f32_gqa4`, `TILE=128`) | 24.8 s (82.97 tok/s) | 117.4 s (69.60 tok/s) | 275.7 s (59.23 tok/s) | 740.9 s (44.07 tok/s) | 502.9 MiB |
+| **`0ffca61` (`v0.2.12-wasm`: `CHUNK=128` blocked GEMM + INT8 global KV + `fast_exp_gqa4`)** | **24.5 s (83.95 tok/s)** | **113.9 s (71.73 tok/s)** | **265.1 s (61.59 tok/s)** | **682.6 s (47.83 tok/s)** | **313.6 MiB** (`-189.3 MiB`) |
+
+### Cross-Platform `v0.2.12-wasm` Results (`4T`, `mem_loaded = 223.3 MiB`)
+
+| Context | Android Chrome (`4T`, USB) | Windows Node 24 (`4T`) | Linux WSL2 Debian (`4T`, Node `v22.14.0`) | Peak RAM |
+|---|---:|---:|---:|---:|
+| **`2K` (`2,045+8` tok)** | **21,252 ms (96.60 tok/s)** | 24,454 ms (83.95 tok/s) | 28,234 ms (72.71 tok/s, `1T 45,377 ms`, `PARITY OK`) | 263.8 MiB |
+| **`8K` (`8,165+4` tok)** | **101,657 ms (80.36 tok/s)** | 113,890 ms (71.73 tok/s) | 116,381 ms (70.19 tok/s) | 272.0 MiB |
+| **`8K Turn 2` (`8,177` tok)** | **602 ms** | — | 629 ms | 272.0 MiB |
+| **`16K` (`16,325+4` tok)** | **261,834 ms (62.36 tok/s)** | 265,112 ms (61.59 tok/s) | 278,126 ms (58.71 tok/s) | 284.2–288.4 MiB |
+| **`16K Turn 2` (`16,337` tok)** | 847 ms | — | **778 ms** | 284.2–288.4 MiB |
+| **`32K` (`32,645+4` tok)** | 1,003,924 ms (32.52 tok/s) | **682,555 ms (47.83 tok/s)** | — | **313.6 MiB** |
+| **`32K Turn 2` (`32,657` tok)** | 1,607 ms (625× vs cold) | **770 ms (886× vs cold)** | — | **313.6 MiB** |
+
+- `69/69` `kevala` Rust unit tests passed in release mode on Linux (`x86_64`, `rustc 1.85.0`, `2.47s`).
+- Prefix reuse hits sub-second follow-ups on desktop (`770 ms` at `32K` on Windows) and `1.6 s` on Android Chrome (`625×` faster than cold `32K`).

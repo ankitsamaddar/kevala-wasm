@@ -55,6 +55,22 @@ Measured on Android 15 WebView (8-core CPU, `crossOriginIsolated: false`, `relax
 
 Parity delta between `simd128` and `relaxed-simd`: `1.16e-6`. Full Stage 1, 2, and 3 benchmarks are in [docs/pipeline-3stage.md](docs/pipeline-3stage.md).
 
+## 32K Long-Context Benchmarks (`v0.2.12-wasm`, `gemma3-270m-q4_0.kevala`, `4T`)
+
+`v0.2.12-wasm` unlocks full **32K (`32,645+4` tok)** context on CPU-only WebAssembly using `CHUNK = 128` blocked GEMM prefill, default per-head symmetric **INT8 global KV cache** (sliding layers stay `f32` capped at `512` tok), branchless SIMD **`fast_exp_gqa4`**, and multi-turn **`cached_ids` KV prefix reuse**. Peak memory grows by only **`+90.3 MiB`** above the loaded model (`223.3 MiB` → `313.6 MiB` at `32K`).
+
+| Context | Android Chrome (`4T`, USB) | Windows Node 24 (`4T`) | Linux WSL2 Debian (`4T`, Node `22`) | Peak RAM |
+|---|---:|---:|---:|---:|
+| **`2K` (`2,045+8` tok)** | **21.3 s (96.60 tok/s)** | 24.5 s (83.95 tok/s) | 28.2 s (72.71 tok/s, `PARITY OK`) | 263.8 MiB |
+| **`8K` (`8,165+4` tok)** | **101.7 s (80.36 tok/s)** | 113.9 s (71.73 tok/s) | 116.4 s (70.19 tok/s) | 272.0 MiB |
+| **`8K Turn 2` (`8,177` tok)** | **602 ms** | — | 629 ms | 272.0 MiB |
+| **`16K` (`16,325+4` tok)** | **261.8 s (62.36 tok/s)** | 265.1 s (61.59 tok/s) | 278.1 s (58.71 tok/s) | 284.2–288.4 MiB |
+| **`16K Turn 2` (`16,337` tok)** | 847 ms | — | **778 ms** | 284.2–288.4 MiB |
+| **`32K` (`32,645+4` tok)** | 1,003.9 s (32.52 tok/s) | **682.6 s (47.83 tok/s)** | — | **313.6 MiB** |
+| **`32K Turn 2` (`32,657` tok)** | 1,607 ms (625× vs cold) | **770 ms (886× vs cold)** | — | **313.6 MiB** |
+
+Windows Node 24 and Linux WSL2 ran on an `Intel Core i3-7020U` (`2C/4T`); Android Chrome (`159`) ran on an `8`-core `2+6 big.LITTLE` phone (`5.5 GiB` RAM). Full optimization progression (`e8c552f` → `0ffca61`) is in [docs/pipeline-3stage.md](docs/pipeline-3stage.md).
+
 ## Repository Layout
 
 | Path | Description |
