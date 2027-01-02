@@ -25,6 +25,7 @@ pub const JOB_KERNELS_Q8: u32 = 7;
 pub const JOB_MULTI_MATVEC: u32 = 8;
 pub const JOB_MULTI_BATCH: u32 = 9;
 pub const JOB_ATTN: u32 = 10;
+pub const JOB_PREFILL_ATTN: u32 = 11;
 
 #[repr(C, align(64))]
 pub struct Task {
@@ -211,6 +212,7 @@ pub fn worker_loop() {
                 match TASK.kind.load(Ordering::Relaxed) {
                     JOB_KERNELS_Q8 => crate::kernels::mt_exec_q8(tid, n_total, &mut panel),
                     JOB_ATTN => crate::gemma3::mt_exec_attn(&mut scores),
+                    JOB_PREFILL_ATTN => crate::gemma3::mt_exec_prefill_attn(),
                     _ => crate::gemma3::mt_exec_job(tid, n_total),
                 }
                 TASK.done.fetch_add(1, Ordering::AcqRel);
@@ -260,6 +262,20 @@ pub fn dispatch_attn_and_wait(n_workers: u32, scores: &mut Vec<f32>) {
         core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
     }
     crate::gemma3::mt_exec_attn(scores);
+    while TASK.done.load(Ordering::Acquire) < n_workers {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub fn dispatch_prefill_attn_and_wait(n_workers: u32) {
+    TASK.done.store(0, Ordering::Relaxed);
+    TASK.next_row.store(0, Ordering::Relaxed);
+    TASK.epoch.fetch_add(1, Ordering::Release);
+    unsafe {
+        core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
+    }
+    crate::gemma3::mt_exec_prefill_attn();
     while TASK.done.load(Ordering::Acquire) < n_workers {
         core::hint::spin_loop();
     }
