@@ -393,7 +393,7 @@ fn dot_q8_row(store: &Store, t: &TensorInfo, row: usize, x: &[f32]) -> f32 {
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-pub(crate) mod q_simd {
+mod q_simd {
     use core::arch::wasm32::*;
 
     #[inline(always)]
