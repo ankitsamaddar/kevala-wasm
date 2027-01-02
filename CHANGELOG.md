@@ -2,6 +2,20 @@
 
 All notable changes to `kevala-wasm` are documented in this file.
 
+## v0.2.12-wasm (2027-01-02)
+
+### Performance
+- perf(gemma3): blocked GEMM (remove 32-tok cap) and SIMD fast_exp_gqa4 (`0ffca61`, ankit)
+- perf(gemma3): batch=128 tiled prefill and default INT8 global KV cache (`3baf54d`, ankit)
+- perf(gemma3): fused simd128 dot_f32_gqa4/axpy_f32_gqa4 with TILE=128 for 8K+ prefill (`e1948ff`, ankit)
+- perf(gemma3): MT query-tiled GQA prefill attention and multi-turn KV prefix reuse (`5f703b2`, ankit)
+- perf(gemma3): cap sliding-window KV cache and dedup RoPE sin_cos in prefill (`e8c552f`, ankit)
+
+### Documentation
+- docs: update CHANGELOG.md for v0.2.11-wasm (`6a41330`, github-actions[bot])
+
+**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.2.11-wasm...v0.2.12-wasm
+
 ## v0.2.11-wasm (2027-01-02)
 
 ### Performance
