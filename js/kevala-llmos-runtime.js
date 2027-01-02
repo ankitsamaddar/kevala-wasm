@@ -43,9 +43,12 @@ export async function ensureIsolation(swUrl = 'sw.js') {
  * so non-VNNI x86-64 CPUs automatically pick `simd128` while ARMv8.2+ dotprod CPUs
  * keep `relaxed-simd`.
  */
-async function probeFastest(rsMod, s128Mod) {
+async function probeFastest(rsMod, s128Mod, { shared = false } = {}) {
   const bench = async (mod) => {
-    const { exports: ex } = await WebAssembly.instantiate(mod, {});
+    const imports = shared
+      ? { env: { memory: new WebAssembly.Memory({ initial: 64, maximum: 32768, shared: true }) } }
+      : {};
+    const { exports: ex } = await WebAssembly.instantiate(mod, imports);
     if (!ex.kevala_q4_matvec || !ex.kevala_alloc || !ex.kevala_free) return Infinity;
     const rows = 256, cols = 640, bpr = cols / 32;
     const dBytes = rows * bpr * 16, sBytes = rows * bpr * 4;
@@ -76,20 +79,20 @@ async function probeFastest(rsMod, s128Mod) {
 }
 
 /** Compile both +relaxed-simd and +simd128 when available and pick the faster one at runtime. */
-export async function compileBest(baseUrl, { autoProbe = true } = {}) {
+export async function compileBest(baseUrl, { autoProbe = true, shared = false } = {}) {
   const s128P = WebAssembly.compileStreaming(fetch(`${baseUrl}_s128.wasm`));
   const rsP = WebAssembly.compileStreaming(fetch(`${baseUrl}_rs.wasm`)).catch(() => null);
   const [s128Mod, rsMod] = await Promise.all([s128P, rsP]);
   if (!rsMod) return { module: s128Mod, simd: 'simd128' };
   if (!autoProbe) return { module: rsMod, simd: 'relaxed-simd' };
-  return probeFastest(rsMod, s128Mod);
+  return probeFastest(rsMod, s128Mod, { shared });
 }
 
-/** Mobile-safe shared WebAssembly.Memory reservation step-down (4 GiB -> 3 -> 2 -> need). */
+/** Mobile-safe shared WebAssembly.Memory reservation step-down (2 GiB module max -> 1.5 -> 1 -> need). */
 export function sharedMemory(modelBytes, headroomBytes = 32 << 20) {
   const need = Math.ceil((modelBytes + headroomBytes) / 65536);
   let lastErr;
-  for (const max of [65535, 49152, 32768, need]) {
+  for (const max of [32768, 24576, 16384, need]) {
     if (max < need) continue;
     try {
       return new WebAssembly.Memory({ initial: 64, maximum: max, shared: true });
@@ -127,7 +130,7 @@ export async function createKevalaMT({
   if (canMT) {
     try {
       const mem = sharedMemory(modelBytes);
-      const { module, simd } = await compileBest(`${baseUrl}_mt`);
+      const { module, simd } = await compileBest(`${baseUrl}_mt`, { shared: true });
       const { exports } = await WebAssembly.instantiate(module, { env: { memory: mem } });
       if (!exports.kevala_mt_set_workers || !exports.worker_loop || !exports.kevala_alloc) {
         throw new Error('MT WASM binary missing required exports');

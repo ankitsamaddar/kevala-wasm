@@ -111,15 +111,15 @@ pub fn row_range(rows: usize, tid: usize, n_total: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Picks a 4-row-aligned dynamic chunk size targeting ~16 chunks per thread,
-/// clamped to `[4, 64]` rows so fast cores steal more work than slow cores
-/// on big.LITTLE CPUs without excessive atomic contention.
+/// Picks a 16-row-aligned (64-byte `f32` cache-line) dynamic chunk size targeting
+/// ~16 chunks per thread, clamped to `[16, 64]` rows so fast cores steal more work
+/// than slow cores on big.LITTLE CPUs without false sharing or excessive contention.
 #[inline]
 pub fn pick_chunk_rows(rows: usize, n_total: usize) -> usize {
-    let blocks = (rows + 3) / 4;
+    let blocks16 = (rows + 15) / 16;
     let target_chunks = (n_total.max(1) * 16).max(1);
-    let per_blocks = (blocks + target_chunks - 1) / target_chunks;
-    (per_blocks * 4).clamp(4, 64)
+    let per_blocks = (blocks16 + target_chunks - 1) / target_chunks;
+    (per_blocks * 16).clamp(16, 64)
 }
 
 /// Claims the next `[r0..r1)` row chunk from the lock-free work queue.
@@ -178,6 +178,8 @@ pub fn worker_loop() {
         }
         let mut seen = TASK.epoch.load(Ordering::Acquire);
         let mut panel: Vec<f32> = Vec::new();
+        let mut spins = 0u32;
+        const WORKER_SPIN_ITERS: u32 = 8192;
         TASK.workers_parked.fetch_add(1, Ordering::Release);
         loop {
             if TASK.shutdown.load(Ordering::Acquire) != 0 {
@@ -186,9 +188,16 @@ pub fn worker_loop() {
             }
             let cur = TASK.epoch.load(Ordering::Acquire);
             if cur == seen {
+                if spins < WORKER_SPIN_ITERS {
+                    spins += 1;
+                    core::hint::spin_loop();
+                    continue;
+                }
+                spins = 0;
                 core::arch::wasm32::memory_atomic_wait32(TASK.epoch.as_ptr() as *mut i32, seen as i32, -1);
                 continue;
             }
+            spins = 0;
             seen = cur;
             if TASK.shutdown.load(Ordering::Acquire) != 0 {
                 TASK.workers_parked.fetch_sub(1, Ordering::Release);
@@ -305,8 +314,8 @@ mod tests {
         for &rows in &[0usize, 1, 3, 4, 5, 7, 63, 64, 65, 640, 2048] {
             for &nt in &[1usize, 2, 4, 8] {
                 let chunk = pick_chunk_rows(rows, nt);
-                assert_eq!(chunk % 4, 0, "chunk={chunk} not 4-aligned");
-                assert!((4..=64).contains(&chunk), "chunk={chunk} out of bounds");
+                assert_eq!(chunk % 16, 0, "chunk={chunk} not 16-aligned");
+                assert!((16..=64).contains(&chunk), "chunk={chunk} out of bounds");
                 TASK.next_row.store(0, Ordering::Relaxed);
                 let mut covered = 0usize;
                 let mut prev_end = 0usize;
