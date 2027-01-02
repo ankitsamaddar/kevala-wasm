@@ -2,6 +2,21 @@
 
 All notable changes to `kevala-wasm` are documented in this file.
 
+## v0.2.8-wasm (2027-01-02)
+
+### Features
+- feat(mt): dynamic atomic work-stealing chunks for big.LITTLE scaling (`45dee57`, ankit)
+- feat(js): default Android/mobile clients to 2T via recommendedThreads() (`db34fad`, ankit)
+
+### Documentation
+- docs: update CHANGELOG.md for v0.2.7-wasm (`3550715`, github-actions[bot])
+
+### Maintenance & CI
+- ci: add Node MT smoke test and thread-safe mt::tests lock (`5ac8653`, ankit)
+- ci: run kevala Rust unit tests on Linux (`a7d3ceb`, ankit)
+
+**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.2.7-wasm...v0.2.8-wasm
+
 ## v0.2.7-wasm (2027-01-01)
 
 ### Features
