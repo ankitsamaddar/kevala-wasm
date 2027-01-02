@@ -45,6 +45,7 @@ pub struct Task {
     pub xs: AtomicUsize,
     pub xb: AtomicUsize,
     pub out: AtomicUsize,
+    pub next_row: AtomicUsize,
     pub argmax_id: [AtomicU32; MAX_THREADS],
     pub argmax_val: [AtomicU32; MAX_THREADS],
 }
@@ -74,6 +75,7 @@ impl Task {
             xs: ZUS,
             xb: ZUS,
             out: ZUS,
+            next_row: ZUS,
             argmax_id: [Z32; MAX_THREADS],
             argmax_val: [Z32; MAX_THREADS],
         }
@@ -93,6 +95,27 @@ pub fn row_range(rows: usize, tid: usize, n_total: usize) -> (usize, usize) {
     let start = (tid * per * 4).min(rows);
     let end = (((tid + 1) * per) * 4).min(rows);
     (start, end)
+}
+
+/// Picks a 4-row-aligned dynamic chunk size targeting ~16 chunks per thread,
+/// clamped to `[4, 64]` rows so fast cores steal more work than slow cores
+/// on big.LITTLE CPUs without excessive atomic contention.
+#[inline]
+pub fn pick_chunk_rows(rows: usize, n_total: usize) -> usize {
+    let blocks = (rows + 3) / 4;
+    let target_chunks = (n_total.max(1) * 16).max(1);
+    let per_blocks = (blocks + target_chunks - 1) / target_chunks;
+    (per_blocks * 4).clamp(4, 64)
+}
+
+/// Claims the next `[r0..r1)` row chunk from the lock-free work queue.
+#[inline]
+pub fn next_chunk(rows: usize, chunk_rows: usize) -> Option<(usize, usize)> {
+    let r0 = TASK.next_row.fetch_add(chunk_rows, Ordering::Relaxed);
+    if r0 >= rows {
+        return None;
+    }
+    Some((r0, (r0 + chunk_rows).min(rows)))
 }
 
 #[inline]
@@ -177,6 +200,7 @@ pub fn worker_loop() {
 pub fn dispatch_and_wait(n_workers: u32) {
     let n_total = (n_workers as usize) + 1;
     TASK.done.store(0, Ordering::Relaxed);
+    TASK.next_row.store(0, Ordering::Relaxed);
     TASK.epoch.fetch_add(1, Ordering::Release);
     unsafe {
         core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
@@ -191,6 +215,7 @@ pub fn dispatch_and_wait(n_workers: u32) {
 pub fn dispatch_kernels_q8_and_wait(n_workers: u32, panel: &mut Vec<f32>) {
     let n_total = (n_workers as usize) + 1;
     TASK.done.store(0, Ordering::Relaxed);
+    TASK.next_row.store(0, Ordering::Relaxed);
     TASK.epoch.fetch_add(1, Ordering::Release);
     unsafe {
         core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
@@ -258,5 +283,31 @@ mod tests {
         assert_eq!(worker_count(), 0);
         assert_eq!(active_workers(), 0);
         set_workers(0);
+    }
+
+    #[test]
+    fn next_chunk_covers_all_rows_disjoint_and_aligned() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for &rows in &[0usize, 1, 3, 4, 5, 7, 63, 64, 65, 640, 2048] {
+            for &nt in &[1usize, 2, 4, 8] {
+                let chunk = pick_chunk_rows(rows, nt);
+                assert_eq!(chunk % 4, 0, "chunk={chunk} not 4-aligned");
+                assert!((4..=64).contains(&chunk), "chunk={chunk} out of bounds");
+                TASK.next_row.store(0, Ordering::Relaxed);
+                let mut covered = 0usize;
+                let mut prev_end = 0usize;
+                while let Some((s, e)) = next_chunk(rows, chunk) {
+                    assert!(s < e && e <= rows);
+                    assert_eq!(s, prev_end);
+                    if e < rows {
+                        assert_eq!((e - s) % 4, 0);
+                    }
+                    covered += e - s;
+                    prev_end = e;
+                }
+                assert_eq!(covered, rows, "rows={rows} nt={nt} chunk={chunk}");
+            }
+        }
+        TASK.next_row.store(0, Ordering::Relaxed);
     }
 }

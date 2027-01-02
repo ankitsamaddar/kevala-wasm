@@ -2462,7 +2462,7 @@ impl Model for Gemma3Engine {
     }
 }
 
-/// Executes the currently published `crate::mt::TASK` row slice for thread `tid` of `n_total`.
+/// Executes the currently published `crate::mt::TASK` via dynamic work-stealing row chunks.
 #[allow(unused_variables)]
 pub fn mt_exec_job(tid: usize, n_total: usize) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
@@ -2471,14 +2471,6 @@ pub fn mt_exec_job(tid: usize, n_total: usize) {
         let t = &crate::mt::TASK;
         let kind = t.kind.load(Ordering::Relaxed);
         let rows = t.rows.load(Ordering::Relaxed);
-        let (r0, r1) = crate::mt::row_range(rows, tid, n_total);
-        if r0 >= r1 {
-            if kind == crate::mt::JOB_Q4_ARGMAX || kind == crate::mt::JOB_Q8_ARGMAX {
-                t.argmax_id[tid].store(0, Ordering::Relaxed);
-                t.argmax_val[tid].store(f32::NEG_INFINITY.to_bits(), Ordering::Relaxed);
-            }
-            return;
-        }
         let cols = t.cols.load(Ordering::Relaxed);
         let bpr = cols / 32;
         let w_data = t.w_data.load(Ordering::Relaxed);
@@ -2487,6 +2479,7 @@ pub fn mt_exec_job(tid: usize, n_total: usize) {
         let xs_p = t.xs.load(Ordering::Relaxed) as *const f32;
         let xb_p = t.xb.load(Ordering::Relaxed) as *const f32;
         let out_p = t.out.load(Ordering::Relaxed) as *mut f32;
+        let chunk = crate::mt::pick_chunk_rows(rows, n_total);
         match kind {
             crate::mt::JOB_Q4_MATVEC => {
                 let data = core::slice::from_raw_parts(w_data as *const u8, rows * bpr * 16);
@@ -2495,7 +2488,9 @@ pub fn mt_exec_job(tid: usize, n_total: usize) {
                 let xs = core::slice::from_raw_parts(xs_p, bpr);
                 let xb = core::slice::from_raw_parts(xb_p, bpr);
                 let out = core::slice::from_raw_parts_mut(out_p, rows);
-                q_simd::matvec_q4_0_preq_rows(data, scales, r0, r1, cols, xq, xs, xb, out);
+                while let Some((r0, r1)) = crate::mt::next_chunk(rows, chunk) {
+                    q_simd::matvec_q4_0_preq_rows(data, scales, r0, r1, cols, xq, xs, xb, out);
+                }
             }
             crate::mt::JOB_Q8_MATVEC => {
                 let block = t.block.load(Ordering::Relaxed);
@@ -2505,7 +2500,9 @@ pub fn mt_exec_job(tid: usize, n_total: usize) {
                 let xq = core::slice::from_raw_parts(xq_p, cols);
                 let xs = core::slice::from_raw_parts(xs_p, bpr);
                 let out = core::slice::from_raw_parts_mut(out_p, rows);
-                q_simd::matvec_q8_preq_rows(q, scales, r0, r1, cols, block, xq, xs, out);
+                while let Some((r0, r1)) = crate::mt::next_chunk(rows, chunk) {
+                    q_simd::matvec_q8_preq_rows(q, scales, r0, r1, cols, block, xq, xs, out);
+                }
             }
             crate::mt::JOB_Q4_BATCH => {
                 let t_len = t.t_len.load(Ordering::Relaxed);
@@ -2517,7 +2514,9 @@ pub fn mt_exec_job(tid: usize, n_total: usize) {
                 let xs = core::slice::from_raw_parts(xs_p, t_len * bpr);
                 let xb = core::slice::from_raw_parts(xb_p, t_len * bpr);
                 let out = core::slice::from_raw_parts_mut(out_p, t_len * out_stride);
-                q_simd::matmul_q4_0_batch_rows(data, scales, r0, r1, cols, t_len, xq, xs, xb, xq_stride, out, out_stride);
+                while let Some((r0, r1)) = crate::mt::next_chunk(rows, chunk) {
+                    q_simd::matmul_q4_0_batch_rows(data, scales, r0, r1, cols, t_len, xq, xs, xb, xq_stride, out, out_stride);
+                }
             }
             crate::mt::JOB_Q8_BATCH => {
                 let block = t.block.load(Ordering::Relaxed);
@@ -2530,7 +2529,9 @@ pub fn mt_exec_job(tid: usize, n_total: usize) {
                 let xq = core::slice::from_raw_parts(xq_p, t_len * xq_stride);
                 let xs = core::slice::from_raw_parts(xs_p, t_len * bpr);
                 let out = core::slice::from_raw_parts_mut(out_p, t_len * out_stride);
-                q_simd::matmul_q8_batch_rows(q, scales, r0, r1, cols, block, t_len, xq, xs, xq_stride, out, out_stride);
+                while let Some((r0, r1)) = crate::mt::next_chunk(rows, chunk) {
+                    q_simd::matmul_q8_batch_rows(q, scales, r0, r1, cols, block, t_len, xq, xs, xq_stride, out, out_stride);
+                }
             }
             crate::mt::JOB_Q4_ARGMAX => {
                 let data = core::slice::from_raw_parts(w_data as *const u8, rows * bpr * 16);
@@ -2538,9 +2539,17 @@ pub fn mt_exec_job(tid: usize, n_total: usize) {
                 let xq = core::slice::from_raw_parts(xq_p, cols);
                 let xs = core::slice::from_raw_parts(xs_p, bpr);
                 let xb = core::slice::from_raw_parts(xb_p, bpr);
-                let (bid, bv) = q_simd::argmax_q4_0_preq_rows(data, scales, r0, r1, cols, xq, xs, xb);
-                t.argmax_id[tid].store(bid, Ordering::Relaxed);
-                t.argmax_val[tid].store(bv.to_bits(), Ordering::Relaxed);
+                let mut best_id = 0u32;
+                let mut best_val = f32::NEG_INFINITY;
+                while let Some((r0, r1)) = crate::mt::next_chunk(rows, chunk) {
+                    let (bid, bv) = q_simd::argmax_q4_0_preq_rows(data, scales, r0, r1, cols, xq, xs, xb);
+                    if bv > best_val || (bv == best_val && bid < best_id) {
+                        best_val = bv;
+                        best_id = bid;
+                    }
+                }
+                t.argmax_id[tid].store(best_id, Ordering::Relaxed);
+                t.argmax_val[tid].store(best_val.to_bits(), Ordering::Relaxed);
             }
             crate::mt::JOB_Q8_ARGMAX => {
                 let block = t.block.load(Ordering::Relaxed);
@@ -2549,9 +2558,17 @@ pub fn mt_exec_job(tid: usize, n_total: usize) {
                 let scales = core::slice::from_raw_parts(w_scales as *const f32, rows * sb_per_row);
                 let xq = core::slice::from_raw_parts(xq_p, cols);
                 let xs = core::slice::from_raw_parts(xs_p, bpr);
-                let (bid, bv) = q_simd::argmax_q8_preq_rows(q, scales, r0, r1, cols, block, xq, xs);
-                t.argmax_id[tid].store(bid, Ordering::Relaxed);
-                t.argmax_val[tid].store(bv.to_bits(), Ordering::Relaxed);
+                let mut best_id = 0u32;
+                let mut best_val = f32::NEG_INFINITY;
+                while let Some((r0, r1)) = crate::mt::next_chunk(rows, chunk) {
+                    let (bid, bv) = q_simd::argmax_q8_preq_rows(q, scales, r0, r1, cols, block, xq, xs);
+                    if bv > best_val || (bv == best_val && bid < best_id) {
+                        best_val = bv;
+                        best_id = bid;
+                    }
+                }
+                t.argmax_id[tid].store(best_id, Ordering::Relaxed);
+                t.argmax_val[tid].store(best_val.to_bits(), Ordering::Relaxed);
             }
             _ => {}
         }

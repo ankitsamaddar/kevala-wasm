@@ -1004,7 +1004,7 @@ mod avx512_dispatch_tests {
     }
 }
 
-/// Executes a disjoint column slice `[n0_start..n0_end)` of `Mat::Q8` `kernels::linear`.
+/// Executes `Mat::Q8` `kernels::linear` via dynamic work-stealing column chunks.
 #[allow(unused_variables)]
 pub fn mt_exec_q8(tid: usize, n_total: usize, panel: &mut Vec<f32>) {
     #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
@@ -1012,10 +1012,6 @@ pub fn mt_exec_q8(tid: usize, n_total: usize, panel: &mut Vec<f32>) {
         use core::sync::atomic::Ordering;
         let tk = &crate::mt::TASK;
         let n = tk.rows.load(Ordering::Relaxed);
-        let (n_start, n_end) = crate::mt::row_range(n, tid, n_total);
-        if n_start >= n_end {
-            return;
-        }
         let k = tk.cols.load(Ordering::Relaxed);
         let block = tk.block.load(Ordering::Relaxed);
         let t = tk.t_len.load(Ordering::Relaxed);
@@ -1029,46 +1025,49 @@ pub fn mt_exec_q8(tid: usize, n_total: usize, panel: &mut Vec<f32>) {
         if panel.len() < NR * k {
             panel.resize(NR * k, 0.0);
         }
-        let mut t0 = 0;
-        while t0 < t {
-            let t1 = (t0 + tb).min(t);
-            let mut n0 = n_start;
-            while n0 < n_end {
-                let rows = NR.min(n_end - n0);
-                dequant_panel(q, scales, k, block, n0, rows, panel);
-                let wp = panel.as_ptr();
-                let b = |j: usize| bias.map_or(0.0, |b| b[n0 + j]);
-                let mut r = t0;
-                if rows == NR && tile() == 1 {
-                    while r + 4 <= t1 {
-                        let o = micro_4x4(x.as_ptr().add(r * k), wp, k);
-                        for (i, row) in o.iter().enumerate() {
-                            for j in 0..NR {
-                                out[(r + i) * n + n0 + j] = row[j] + b(j);
+        let chunk = crate::mt::pick_chunk_rows(n, n_total);
+        while let Some((n_start, n_end)) = crate::mt::next_chunk(n, chunk) {
+            let mut t0 = 0;
+            while t0 < t {
+                let t1 = (t0 + tb).min(t);
+                let mut n0 = n_start;
+                while n0 < n_end {
+                    let rows = NR.min(n_end - n0);
+                    dequant_panel(q, scales, k, block, n0, rows, panel);
+                    let wp = panel.as_ptr();
+                    let b = |j: usize| bias.map_or(0.0, |b| b[n0 + j]);
+                    let mut r = t0;
+                    if rows == NR && tile() == 1 {
+                        while r + 4 <= t1 {
+                            let o = micro_4x4(x.as_ptr().add(r * k), wp, k);
+                            for (i, row) in o.iter().enumerate() {
+                                for j in 0..NR {
+                                    out[(r + i) * n + n0 + j] = row[j] + b(j);
+                                }
                             }
+                            r += 4;
                         }
-                        r += 4;
                     }
-                }
-                if rows == NR {
-                    while r + 2 <= t1 {
-                        let (o0, o1) = micro_2x4(x.as_ptr().add(r * k), x.as_ptr().add((r + 1) * k), wp, k);
-                        for j in 0..NR {
-                            out[r * n + n0 + j] = o0[j] + b(j);
-                            out[(r + 1) * n + n0 + j] = o1[j] + b(j);
+                    if rows == NR {
+                        while r + 2 <= t1 {
+                            let (o0, o1) = micro_2x4(x.as_ptr().add(r * k), x.as_ptr().add((r + 1) * k), wp, k);
+                            for j in 0..NR {
+                                out[r * n + n0 + j] = o0[j] + b(j);
+                                out[(r + 1) * n + n0 + j] = o1[j] + b(j);
+                            }
+                            r += 2;
                         }
-                        r += 2;
                     }
-                }
-                while r < t1 {
-                    for j in 0..rows {
-                        out[r * n + n0 + j] = dot4(x.as_ptr().add(r * k), wp.add(j * k), k) + b(j);
+                    while r < t1 {
+                        for j in 0..rows {
+                            out[r * n + n0 + j] = dot4(x.as_ptr().add(r * k), wp.add(j * k), k) + b(j);
+                        }
+                        r += 1;
                     }
-                    r += 1;
+                    n0 += NR;
                 }
-                n0 += NR;
+                t0 = t1;
             }
-            t0 = t1;
         }
     }
 }
