@@ -237,6 +237,7 @@ pub struct Gemma3Engine {
     inv_freq_global: Vec<f32>,
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
+    kv_q8: Vec<KvCacheQ8>,
     pos: usize,
     cached_ids: Vec<u32>,
     scratch: Scratch,
@@ -651,6 +652,598 @@ fn axpy_f32_gqa4(
             ao1[i] += w1 * vv;
             ao2[i] += w2 * vv;
             ao3[i] += w3 * vv;
+        }
+    }
+}
+
+/// Per-head symmetric INT8 quantized KV cache (`i8[hd]` + `1 f32 scale` per head).
+/// Cuts 32K global KV cache from `192.0 MiB` (`f32`) down to `48.8 MiB` (`3.94x` smaller)
+/// and reduces attention memory bandwidth by `~4x`.
+pub struct KvCacheQ8 {
+    pub k_q: Vec<i8>,
+    pub k_s: Vec<f32>,
+    pub v_q: Vec<i8>,
+    pub v_s: Vec<f32>,
+    pub kv_dim: usize,
+    pub n_kh: usize,
+    pub hd: usize,
+}
+
+impl KvCacheQ8 {
+    pub fn new(n_kh: usize, hd: usize) -> Self {
+        Self {
+            k_q: Vec::new(),
+            k_s: Vec::new(),
+            v_q: Vec::new(),
+            v_s: Vec::new(),
+            kv_dim: n_kh * hd,
+            n_kh,
+            hd,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.k_q.clear();
+        self.k_s.clear();
+        self.v_q.clear();
+        self.v_s.clear();
+    }
+
+    #[inline]
+    pub fn len_tokens(&self) -> usize {
+        self.k_s.len() / self.n_kh
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn byte_len(&self) -> usize {
+        (self.k_q.len() + self.v_q.len()) + (self.k_s.len() + self.v_s.len()) * 4
+    }
+
+    #[inline]
+    fn quantize_head(src: &[f32], dst_q: &mut Vec<i8>, dst_s: &mut Vec<f32>) {
+        let mut amax = 0.0f32;
+        for &v in src {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        dst_s.push(scale);
+        dst_q.reserve(src.len());
+        for &v in src {
+            dst_q.push((v * inv).round().clamp(-127.0, 127.0) as i8);
+        }
+    }
+
+    #[inline]
+    pub fn push_token(&mut self, k: &[f32], v: &[f32]) {
+        for kh in 0..self.n_kh {
+            Self::quantize_head(&k[kh * self.hd..(kh + 1) * self.hd], &mut self.k_q, &mut self.k_s);
+            Self::quantize_head(&v[kh * self.hd..(kh + 1) * self.hd], &mut self.v_q, &mut self.v_s);
+        }
+    }
+}
+
+#[inline]
+fn dot_f32_i8_scaled(q: &[f32], k_q: &[i8], k_scale: f32) -> f32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let n = q.len();
+        let mut acc0 = f32x4_splat(0.0);
+        let mut acc1 = f32x4_splat(0.0);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let k16 = v128_load(k_q.as_ptr().add(i) as *const v128);
+            let k_lo = i16x8_extend_low_i8x16(k16);
+            let k_hi = i16x8_extend_high_i8x16(k16);
+            let vk0 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(k_lo));
+            let vk1 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(k_lo));
+            let vk2 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(k_hi));
+            let vk3 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(k_hi));
+            let qp = q.as_ptr().add(i);
+            let vq0 = v128_load(qp as *const v128);
+            let vq1 = v128_load(qp.add(4) as *const v128);
+            let vq2 = v128_load(qp.add(8) as *const v128);
+            let vq3 = v128_load(qp.add(12) as *const v128);
+            #[cfg(target_feature = "relaxed-simd")]
+            {
+                acc0 = f32x4_relaxed_madd(vq0, vk0, acc0);
+                acc1 = f32x4_relaxed_madd(vq1, vk1, acc1);
+                acc0 = f32x4_relaxed_madd(vq2, vk2, acc0);
+                acc1 = f32x4_relaxed_madd(vq3, vk3, acc1);
+            }
+            #[cfg(not(target_feature = "relaxed-simd"))]
+            {
+                acc0 = f32x4_add(acc0, f32x4_mul(vq0, vk0));
+                acc1 = f32x4_add(acc1, f32x4_mul(vq1, vk1));
+                acc0 = f32x4_add(acc0, f32x4_mul(vq2, vk2));
+                acc1 = f32x4_add(acc1, f32x4_mul(vq3, vk3));
+            }
+            i += 16;
+        }
+        let mut acc = f32x4_add(acc0, acc1);
+        while i + 4 <= n {
+            let vq = v128_load(q.as_ptr().add(i) as *const v128);
+            let vk = f32x4_convert_i32x4(i32x4(k_q[i] as i32, k_q[i + 1] as i32, k_q[i + 2] as i32, k_q[i + 3] as i32));
+            acc = f32x4_add(acc, f32x4_mul(vq, vk));
+            i += 4;
+        }
+        let shuf = i32x4_shuffle::<2, 3, 0, 1>(acc, acc);
+        let s2 = f32x4_add(acc, shuf);
+        let shuf2 = i32x4_shuffle::<1, 0, 3, 2>(s2, s2);
+        let mut sum = f32x4_extract_lane::<0>(f32x4_add(s2, shuf2));
+        while i < n {
+            sum += q[i] * (k_q[i] as f32);
+            i += 1;
+        }
+        sum * k_scale
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut sum = 0.0f32;
+        for i in 0..q.len() {
+            sum += q[i] * (k_q[i] as f32);
+        }
+        sum * k_scale
+    }
+}
+
+#[inline]
+fn dot_f32_i8_gqa4(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k_q: &[i8], k_scale: f32) -> (f32, f32, f32, f32) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let n = k_q.len();
+        let (mut a0, mut a1, mut a2, mut a3) = (f32x4_splat(0.0), f32x4_splat(0.0), f32x4_splat(0.0), f32x4_splat(0.0));
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let k16 = v128_load(k_q.as_ptr().add(i) as *const v128);
+            let k_lo = i16x8_extend_low_i8x16(k16);
+            let k_hi = i16x8_extend_high_i8x16(k16);
+            let ks = [
+                f32x4_convert_i32x4(i32x4_extend_low_i16x8(k_lo)),
+                f32x4_convert_i32x4(i32x4_extend_high_i16x8(k_lo)),
+                f32x4_convert_i32x4(i32x4_extend_low_i16x8(k_hi)),
+                f32x4_convert_i32x4(i32x4_extend_high_i16x8(k_hi)),
+            ];
+            let p0 = q0.as_ptr().add(i);
+            let p1 = q1.as_ptr().add(i);
+            let p2 = q2.as_ptr().add(i);
+            let p3 = q3.as_ptr().add(i);
+            for c in 0..4usize {
+                let off = c * 4;
+                let vk = ks[c];
+                let v0 = v128_load(p0.add(off) as *const v128);
+                let v1 = v128_load(p1.add(off) as *const v128);
+                let v2 = v128_load(p2.add(off) as *const v128);
+                let v3 = v128_load(p3.add(off) as *const v128);
+                #[cfg(target_feature = "relaxed-simd")]
+                {
+                    a0 = f32x4_relaxed_madd(v0, vk, a0);
+                    a1 = f32x4_relaxed_madd(v1, vk, a1);
+                    a2 = f32x4_relaxed_madd(v2, vk, a2);
+                    a3 = f32x4_relaxed_madd(v3, vk, a3);
+                }
+                #[cfg(not(target_feature = "relaxed-simd"))]
+                {
+                    a0 = f32x4_add(a0, f32x4_mul(v0, vk));
+                    a1 = f32x4_add(a1, f32x4_mul(v1, vk));
+                    a2 = f32x4_add(a2, f32x4_mul(v2, vk));
+                    a3 = f32x4_add(a3, f32x4_mul(v3, vk));
+                }
+            }
+            i += 16;
+        }
+        let hsum = |v: v128| -> f32 {
+            let s1 = f32x4_add(v, i32x4_shuffle::<2, 3, 0, 1>(v, v));
+            f32x4_extract_lane::<0>(f32x4_add(s1, i32x4_shuffle::<1, 0, 3, 2>(s1, s1)))
+        };
+        let (mut r0, mut r1, mut r2, mut r3) = (hsum(a0), hsum(a1), hsum(a2), hsum(a3));
+        while i < n {
+            let kv = k_q[i] as f32;
+            r0 += q0[i] * kv;
+            r1 += q1[i] * kv;
+            r2 += q2[i] * kv;
+            r3 += q3[i] * kv;
+            i += 1;
+        }
+        (r0 * k_scale, r1 * k_scale, r2 * k_scale, r3 * k_scale)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        (
+            dot_f32_i8_scaled(q0, k_q, k_scale),
+            dot_f32_i8_scaled(q1, k_q, k_scale),
+            dot_f32_i8_scaled(q2, k_q, k_scale),
+            dot_f32_i8_scaled(q3, k_q, k_scale),
+        )
+    }
+}
+
+#[inline]
+fn axpy_i8_scaled(dst: &mut [f32], p: f32, v_q: &[i8], v_scale: f32) {
+    let ps = p * v_scale;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let n = dst.len();
+        let vp = f32x4_splat(ps);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let v16 = v128_load(v_q.as_ptr().add(i) as *const v128);
+            let v_lo = i16x8_extend_low_i8x16(v16);
+            let v_hi = i16x8_extend_high_i8x16(v16);
+            let vs = [
+                f32x4_convert_i32x4(i32x4_extend_low_i16x8(v_lo)),
+                f32x4_convert_i32x4(i32x4_extend_high_i16x8(v_lo)),
+                f32x4_convert_i32x4(i32x4_extend_low_i16x8(v_hi)),
+                f32x4_convert_i32x4(i32x4_extend_high_i16x8(v_hi)),
+            ];
+            let dp = dst.as_mut_ptr().add(i);
+            for c in 0..4usize {
+                let off = c * 4;
+                let vd = v128_load(dp.add(off) as *const v128);
+                #[cfg(target_feature = "relaxed-simd")]
+                let res = f32x4_relaxed_madd(vp, vs[c], vd);
+                #[cfg(not(target_feature = "relaxed-simd"))]
+                let res = f32x4_add(vd, f32x4_mul(vp, vs[c]));
+                v128_store(dp.add(off) as *mut v128, res);
+            }
+            i += 16;
+        }
+        while i < n {
+            dst[i] += ps * (v_q[i] as f32);
+            i += 1;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for i in 0..dst.len() {
+            dst[i] += ps * (v_q[i] as f32);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn axpy_i8_gqa4(
+    d0: &mut [f32],
+    d1: &mut [f32],
+    d2: &mut [f32],
+    d3: &mut [f32],
+    w0: f32,
+    w1: f32,
+    w2: f32,
+    w3: f32,
+    v_q: &[i8],
+    v_scale: f32,
+) {
+    let (s0, s1, s2, s3) = (w0 * v_scale, w1 * v_scale, w2 * v_scale, w3 * v_scale);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let n = v_q.len();
+        let (vw0, vw1, vw2, vw3) = (f32x4_splat(s0), f32x4_splat(s1), f32x4_splat(s2), f32x4_splat(s3));
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let v16 = v128_load(v_q.as_ptr().add(i) as *const v128);
+            let v_lo = i16x8_extend_low_i8x16(v16);
+            let v_hi = i16x8_extend_high_i8x16(v16);
+            let vs = [
+                f32x4_convert_i32x4(i32x4_extend_low_i16x8(v_lo)),
+                f32x4_convert_i32x4(i32x4_extend_high_i16x8(v_lo)),
+                f32x4_convert_i32x4(i32x4_extend_low_i16x8(v_hi)),
+                f32x4_convert_i32x4(i32x4_extend_high_i16x8(v_hi)),
+            ];
+            let p0 = d0.as_mut_ptr().add(i);
+            let p1 = d1.as_mut_ptr().add(i);
+            let p2 = d2.as_mut_ptr().add(i);
+            let p3 = d3.as_mut_ptr().add(i);
+            for c in 0..4usize {
+                let off = c * 4;
+                let vv = vs[c];
+                let vd0 = v128_load(p0.add(off) as *const v128);
+                let vd1 = v128_load(p1.add(off) as *const v128);
+                let vd2 = v128_load(p2.add(off) as *const v128);
+                let vd3 = v128_load(p3.add(off) as *const v128);
+                #[cfg(target_feature = "relaxed-simd")]
+                {
+                    v128_store(p0.add(off) as *mut v128, f32x4_relaxed_madd(vw0, vv, vd0));
+                    v128_store(p1.add(off) as *mut v128, f32x4_relaxed_madd(vw1, vv, vd1));
+                    v128_store(p2.add(off) as *mut v128, f32x4_relaxed_madd(vw2, vv, vd2));
+                    v128_store(p3.add(off) as *mut v128, f32x4_relaxed_madd(vw3, vv, vd3));
+                }
+                #[cfg(not(target_feature = "relaxed-simd"))]
+                {
+                    v128_store(p0.add(off) as *mut v128, f32x4_add(vd0, f32x4_mul(vw0, vv)));
+                    v128_store(p1.add(off) as *mut v128, f32x4_add(vd1, f32x4_mul(vw1, vv)));
+                    v128_store(p2.add(off) as *mut v128, f32x4_add(vd2, f32x4_mul(vw2, vv)));
+                    v128_store(p3.add(off) as *mut v128, f32x4_add(vd3, f32x4_mul(vw3, vv)));
+                }
+            }
+            i += 16;
+        }
+        while i < n {
+            let vv = v_q[i] as f32;
+            d0[i] += s0 * vv;
+            d1[i] += s1 * vv;
+            d2[i] += s2 * vv;
+            d3[i] += s3 * vv;
+            i += 1;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for i in 0..v_q.len() {
+            let vv = v_q[i] as f32;
+            d0[i] += s0 * vv;
+            d1[i] += s1 * vv;
+            d2[i] += s2 * vv;
+            d3[i] += s3 * vv;
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn online_softmax_attn_q8(
+    qs: &[f32],
+    k_q: &[i8],
+    k_s: &[f32],
+    v_q: &[i8],
+    v_s: &[f32],
+    start_t: usize,
+    total_t: usize,
+    kv_dim: usize,
+    n_kh: usize,
+    kh: usize,
+    hd: usize,
+    attn_scale: f32,
+    out: &mut [f32],
+) {
+    if start_t >= total_t {
+        out.fill(0.0);
+        return;
+    }
+    const TILE: usize = 128;
+    let mut tile_s = [0.0f32; TILE];
+    let mut max_s = f32::NEG_INFINITY;
+    let mut sum_e = 0.0f32;
+    out.fill(0.0);
+
+    let mut base = start_t;
+    while base < total_t {
+        let end = (base + TILE).min(total_t);
+        let n = end - base;
+        let mut tile_max = f32::NEG_INFINITY;
+        for j in 0..n {
+            let ti = base + j;
+            let q_off = ti * kv_dim + kh * hd;
+            let s_off = ti * n_kh + kh;
+            let s = dot_f32_i8_scaled(qs, &k_q[q_off..q_off + hd], k_s[s_off] * attn_scale);
+            tile_s[j] = s;
+            if s > tile_max {
+                tile_max = s;
+            }
+        }
+        if tile_max > max_s {
+            let corr = if max_s == f32::NEG_INFINITY { 0.0 } else { (max_s - tile_max).exp() };
+            max_s = tile_max;
+            if corr != 0.0 {
+                sum_e *= corr;
+                scale_f32_slice(out, corr);
+            }
+        }
+        for j in 0..n {
+            let d = tile_s[j] - max_s;
+            if d > -18.5 {
+                let w = d.exp();
+                sum_e += w;
+                let ti = base + j;
+                let q_off = ti * kv_dim + kh * hd;
+                let s_off = ti * n_kh + kh;
+                axpy_i8_scaled(out, w, &v_q[q_off..q_off + hd], v_s[s_off]);
+            }
+        }
+        base = end;
+    }
+    if sum_e > 0.0 {
+        scale_f32_slice(out, 1.0 / sum_e);
+    }
+}
+
+/// Block-tiled GQA online-softmax attention over raw INT8 KV slices.
+/// Combines `4x` INT8 KV compression with `gqa` KV-head reuse (`~16x` less DRAM traffic on Gemma 3).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn online_softmax_gqa_q8_slices(
+    q_token: &[f32],
+    k_q: &[i8],
+    k_s: &[f32],
+    v_q: &[i8],
+    v_s: &[f32],
+    start_t: usize,
+    total_t: usize,
+    kv_dim: usize,
+    n_kh: usize,
+    kh: usize,
+    gqa: usize,
+    hd: usize,
+    attn_scale: f32,
+    ao_token: &mut [f32],
+) {
+    let q_start = kh * gqa;
+    if start_t >= total_t {
+        ao_token[q_start * hd..(q_start + gqa) * hd].fill(0.0);
+        return;
+    }
+    if gqa == 1 {
+        online_softmax_attn_q8(
+            &q_token[q_start * hd..(q_start + 1) * hd],
+            k_q,
+            k_s,
+            v_q,
+            v_s,
+            start_t,
+            total_t,
+            kv_dim,
+            n_kh,
+            kh,
+            hd,
+            attn_scale,
+            &mut ao_token[q_start * hd..(q_start + 1) * hd],
+        );
+        return;
+    }
+
+    const TILE: usize = 128;
+    if gqa == 4 {
+        let q0 = &q_token[q_start * hd..(q_start + 1) * hd];
+        let q1 = &q_token[(q_start + 1) * hd..(q_start + 2) * hd];
+        let q2 = &q_token[(q_start + 2) * hd..(q_start + 3) * hd];
+        let q3 = &q_token[(q_start + 3) * hd..(q_start + 4) * hd];
+        let ao_slice = &mut ao_token[q_start * hd..(q_start + 4) * hd];
+        ao_slice.fill(0.0);
+        let (ao0, rest) = ao_slice.split_at_mut(hd);
+        let (ao1, rest) = rest.split_at_mut(hd);
+        let (ao2, ao3) = rest.split_at_mut(hd);
+
+        let mut ts0 = [0.0f32; TILE];
+        let mut ts1 = [0.0f32; TILE];
+        let mut ts2 = [0.0f32; TILE];
+        let mut ts3 = [0.0f32; TILE];
+        let (mut m0, mut m1, mut m2, mut m3) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let (mut e0, mut e1, mut e2, mut e3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
+        let mut base = start_t;
+        while base < total_t {
+            let end = (base + TILE).min(total_t);
+            let n = end - base;
+            let (mut tm0, mut tm1, mut tm2, mut tm3) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for j in 0..n {
+                let ti = base + j;
+                let q_off = ti * kv_dim + kh * hd;
+                let s_off = ti * n_kh + kh;
+                let (s0, s1, s2, s3) = dot_f32_i8_gqa4(q0, q1, q2, q3, &k_q[q_off..q_off + hd], k_s[s_off] * attn_scale);
+                ts0[j] = s0;
+                ts1[j] = s1;
+                ts2[j] = s2;
+                ts3[j] = s3;
+                if s0 > tm0 { tm0 = s0; }
+                if s1 > tm1 { tm1 = s1; }
+                if s2 > tm2 { tm2 = s2; }
+                if s3 > tm3 { tm3 = s3; }
+            }
+            if tm0 > m0 {
+                let c = if m0 == f32::NEG_INFINITY { 0.0 } else { (m0 - tm0).exp() };
+                m0 = tm0;
+                if c != 0.0 { e0 *= c; scale_f32_slice(ao0, c); }
+            }
+            if tm1 > m1 {
+                let c = if m1 == f32::NEG_INFINITY { 0.0 } else { (m1 - tm1).exp() };
+                m1 = tm1;
+                if c != 0.0 { e1 *= c; scale_f32_slice(ao1, c); }
+            }
+            if tm2 > m2 {
+                let c = if m2 == f32::NEG_INFINITY { 0.0 } else { (m2 - tm2).exp() };
+                m2 = tm2;
+                if c != 0.0 { e2 *= c; scale_f32_slice(ao2, c); }
+            }
+            if tm3 > m3 {
+                let c = if m3 == f32::NEG_INFINITY { 0.0 } else { (m3 - tm3).exp() };
+                m3 = tm3;
+                if c != 0.0 { e3 *= c; scale_f32_slice(ao3, c); }
+            }
+            for j in 0..n {
+                let d0 = ts0[j] - m0;
+                let d1 = ts1[j] - m1;
+                let d2 = ts2[j] - m2;
+                let d3 = ts3[j] - m3;
+                let w0 = if d0 > -18.5 { let w = d0.exp(); e0 += w; w } else { 0.0 };
+                let w1 = if d1 > -18.5 { let w = d1.exp(); e1 += w; w } else { 0.0 };
+                let w2 = if d2 > -18.5 { let w = d2.exp(); e2 += w; w } else { 0.0 };
+                let w3 = if d3 > -18.5 { let w = d3.exp(); e3 += w; w } else { 0.0 };
+                if w0 != 0.0 || w1 != 0.0 || w2 != 0.0 || w3 != 0.0 {
+                    let ti = base + j;
+                    let q_off = ti * kv_dim + kh * hd;
+                    let s_off = ti * n_kh + kh;
+                    axpy_i8_gqa4(ao0, ao1, ao2, ao3, w0, w1, w2, w3, &v_q[q_off..q_off + hd], v_s[s_off]);
+                }
+            }
+            base = end;
+        }
+        if e0 > 0.0 { scale_f32_slice(ao0, 1.0 / e0); }
+        if e1 > 0.0 { scale_f32_slice(ao1, 1.0 / e1); }
+        if e2 > 0.0 { scale_f32_slice(ao2, 1.0 / e2); }
+        if e3 > 0.0 { scale_f32_slice(ao3, 1.0 / e3); }
+        return;
+    }
+
+    const MAX_GQA: usize = 8;
+    debug_assert!(gqa <= MAX_GQA);
+
+    let mut tile_s = [[0.0f32; TILE]; MAX_GQA];
+    let mut max_s = [f32::NEG_INFINITY; MAX_GQA];
+    let mut sum_e = [0.0f32; MAX_GQA];
+    ao_token[q_start * hd..(q_start + gqa) * hd].fill(0.0);
+
+    let mut base = start_t;
+    while base < total_t {
+        let end = (base + TILE).min(total_t);
+        let n = end - base;
+        let mut tile_max = [f32::NEG_INFINITY; MAX_GQA];
+        for j in 0..n {
+            let ti = base + j;
+            let q_off = ti * kv_dim + kh * hd;
+            let s_off = ti * n_kh + kh;
+            let ks = &k_q[q_off..q_off + hd];
+            let k_sc = k_s[s_off] * attn_scale;
+            for g in 0..gqa {
+                let qh = q_start + g;
+                let s = dot_f32_i8_scaled(&q_token[qh * hd..(qh + 1) * hd], ks, k_sc);
+                tile_s[g][j] = s;
+                if s > tile_max[g] {
+                    tile_max[g] = s;
+                }
+            }
+        }
+        for g in 0..gqa {
+            if tile_max[g] > max_s[g] {
+                let corr = if max_s[g] == f32::NEG_INFINITY { 0.0 } else { (max_s[g] - tile_max[g]).exp() };
+                max_s[g] = tile_max[g];
+                if corr != 0.0 {
+                    sum_e[g] *= corr;
+                    let qh = q_start + g;
+                    scale_f32_slice(&mut ao_token[qh * hd..(qh + 1) * hd], corr);
+                }
+            }
+        }
+        for j in 0..n {
+            let ti = base + j;
+            let q_off = ti * kv_dim + kh * hd;
+            let s_off = ti * n_kh + kh;
+            let vs = &v_q[q_off..q_off + hd];
+            let v_sc = v_s[s_off];
+            for g in 0..gqa {
+                let d = tile_s[g][j] - max_s[g];
+                if d > -18.5 {
+                    let w = d.exp();
+                    sum_e[g] += w;
+                    let qh = q_start + g;
+                    axpy_i8_scaled(&mut ao_token[qh * hd..(qh + 1) * hd], w, vs, v_sc);
+                }
+            }
+        }
+        base = end;
+    }
+    for g in 0..gqa {
+        if sum_e[g] > 0.0 {
+            let qh = q_start + g;
+            scale_f32_slice(&mut ao_token[qh * hd..(qh + 1) * hd], 1.0 / sum_e[g]);
         }
     }
 }
@@ -2186,6 +2779,9 @@ impl Gemma3Engine {
 
         let k_cache = vec![Vec::new(); cfg.num_hidden_layers];
         let v_cache = vec![Vec::new(); cfg.num_hidden_layers];
+        let kv_q8 = (0..cfg.num_hidden_layers)
+            .map(|_| KvCacheQ8::new(cfg.num_key_value_heads, cfg.head_dim))
+            .collect();
         let scratch = Scratch::new(&cfg);
 
         Ok(Self {
@@ -2200,6 +2796,7 @@ impl Gemma3Engine {
             inv_freq_global,
             k_cache,
             v_cache,
+            kv_q8,
             pos: 0,
             cached_ids: Vec::new(),
             scratch,
@@ -2212,6 +2809,9 @@ impl Gemma3Engine {
             c.clear();
         }
         for c in &mut self.v_cache {
+            c.clear();
+        }
+        for c in &mut self.kv_q8 {
             c.clear();
         }
         self.cached_ids.clear();
@@ -2293,17 +2893,23 @@ impl Gemma3Engine {
                 }
             }
 
-            push_kv(
-                &mut self.k_cache[l],
-                &mut self.v_cache[l],
-                &sc.k,
-                &sc.v,
-                self.cfg.is_sliding[l],
-                self.cfg.sliding_window,
-                kv_dim,
-            );
-            let total_t = self.k_cache[l].len() / kv_dim;
-            let start_t = if self.cfg.is_sliding[l] && total_t > self.cfg.sliding_window {
+            let is_sliding = self.cfg.is_sliding[l];
+            let total_t = if is_sliding {
+                push_kv(
+                    &mut self.k_cache[l],
+                    &mut self.v_cache[l],
+                    &sc.k,
+                    &sc.v,
+                    true,
+                    self.cfg.sliding_window,
+                    kv_dim,
+                );
+                self.k_cache[l].len() / kv_dim
+            } else {
+                self.kv_q8[l].push_token(&sc.k, &sc.v);
+                self.kv_q8[l].len_tokens()
+            };
+            let start_t = if is_sliding && total_t > self.cfg.sliding_window {
                 total_t - self.cfg.sliding_window
             } else {
                 0
@@ -2330,8 +2936,18 @@ impl Gemma3Engine {
                     t.t_len.store(total_t, Ordering::Relaxed);
                     t.stride.store(start_t, Ordering::Relaxed);
                     t.out_stride.store(kv_dim, Ordering::Relaxed);
-                    t.w_data.store(self.k_cache[l].as_ptr() as usize, Ordering::Relaxed);
-                    t.w_scales.store(self.v_cache[l].as_ptr() as usize, Ordering::Relaxed);
+                    if is_sliding {
+                        t.multi_is_q8.store(0, Ordering::Relaxed);
+                        t.w_data.store(self.k_cache[l].as_ptr() as usize, Ordering::Relaxed);
+                        t.w_scales.store(self.v_cache[l].as_ptr() as usize, Ordering::Relaxed);
+                    } else {
+                        let kv = &self.kv_q8[l];
+                        t.multi_is_q8.store(1, Ordering::Relaxed);
+                        t.w_data.store(kv.k_q.as_ptr() as usize, Ordering::Relaxed);
+                        t.w_scales.store(kv.v_q.as_ptr() as usize, Ordering::Relaxed);
+                        t.multi_w_data[0].store(kv.k_s.as_ptr() as usize, Ordering::Relaxed);
+                        t.multi_w_data[1].store(kv.v_s.as_ptr() as usize, Ordering::Relaxed);
+                    }
                     t.xq.store(sc.q.as_ptr() as usize, Ordering::Relaxed);
                     t.xs.store(attn_scale.to_bits() as usize, Ordering::Relaxed);
                     t.out.store(sc.attn_out.as_mut_ptr() as usize, Ordering::Relaxed);
@@ -2342,18 +2958,37 @@ impl Gemma3Engine {
                     let kh = qh / gqa;
                     let qs = &sc.q[qh * hd..(qh + 1) * hd];
                     let ao = &mut sc.attn_out[qh * hd..(qh + 1) * hd];
-                    online_softmax_attn_f32(
-                        qs,
-                        &self.k_cache[l],
-                        &self.v_cache[l],
-                        start_t,
-                        total_t,
-                        kv_dim,
-                        kh,
-                        hd,
-                        attn_scale,
-                        ao,
-                    );
+                    if is_sliding {
+                        online_softmax_attn_f32(
+                            qs,
+                            &self.k_cache[l],
+                            &self.v_cache[l],
+                            start_t,
+                            total_t,
+                            kv_dim,
+                            kh,
+                            hd,
+                            attn_scale,
+                            ao,
+                        );
+                    } else {
+                        let kv = &self.kv_q8[l];
+                        online_softmax_attn_q8(
+                            qs,
+                            &kv.k_q,
+                            &kv.k_s,
+                            &kv.v_q,
+                            &kv.v_s,
+                            start_t,
+                            total_t,
+                            kv_dim,
+                            n_kh,
+                            kh,
+                            hd,
+                            attn_scale,
+                            ao,
+                        );
+                    }
                 }
             }
 
@@ -2658,18 +3293,24 @@ impl Gemma3Engine {
                                 apply_rope(s, hd, pos, freqs);
                             }
                         }
-                        push_kv(
-                            &mut self.k_cache[l],
-                            &mut self.v_cache[l],
-                            &k4[i],
-                            &v4[i],
-                            self.cfg.is_sliding[l],
-                            self.cfg.sliding_window,
-                            kv_dim,
-                        );
+                        let is_sliding = self.cfg.is_sliding[l];
+                        let total_t = if is_sliding {
+                            push_kv(
+                                &mut self.k_cache[l],
+                                &mut self.v_cache[l],
+                                &k4[i],
+                                &v4[i],
+                                true,
+                                self.cfg.sliding_window,
+                                kv_dim,
+                            );
+                            self.k_cache[l].len() / kv_dim
+                        } else {
+                            self.kv_q8[l].push_token(&k4[i], &v4[i]);
+                            self.kv_q8[l].len_tokens()
+                        };
 
-                        let total_t = self.k_cache[l].len() / kv_dim;
-                        let start_t = if self.cfg.is_sliding[l] && total_t > self.cfg.sliding_window {
+                        let start_t = if is_sliding && total_t > self.cfg.sliding_window {
                             total_t - self.cfg.sliding_window
                         } else {
                             0
@@ -2678,27 +3319,37 @@ impl Gemma3Engine {
                         for qh in 0..n_qh {
                             let kh = qh / gqa;
                             let qs = &q4[i][qh * hd..(qh + 1) * hd];
-                            sc.scores.clear();
-                            let mut max_s = f32::NEG_INFINITY;
-                            for t in start_t..total_t {
-                                let ks = &self.k_cache[l][t * kv_dim + kh * hd..t * kv_dim + (kh + 1) * hd];
-                                let score = dot_f32_slice(qs, ks) * attn_scale;
-                                if score > max_s {
-                                    max_s = score;
-                                }
-                                sc.scores.push(score);
-                            }
-                            let mut sum_e = 0.0f32;
-                            for s in &mut sc.scores {
-                                *s = (*s - max_s).exp();
-                                sum_e += *s;
-                            }
-                            let inv_e = 1.0 / sum_e;
                             let ao = &mut ao4[i][qh * hd..(qh + 1) * hd];
-                            for (idx, t) in (start_t..total_t).enumerate() {
-                                let p = sc.scores[idx] * inv_e;
-                                let vs = &self.v_cache[l][t * kv_dim + kh * hd..t * kv_dim + (kh + 1) * hd];
-                                axpy_f32_slice(ao, p, vs);
+                            if is_sliding {
+                                online_softmax_attn_f32(
+                                    qs,
+                                    &self.k_cache[l],
+                                    &self.v_cache[l],
+                                    start_t,
+                                    total_t,
+                                    kv_dim,
+                                    kh,
+                                    hd,
+                                    attn_scale,
+                                    ao,
+                                );
+                            } else {
+                                let kv = &self.kv_q8[l];
+                                online_softmax_attn_q8(
+                                    qs,
+                                    &kv.k_q,
+                                    &kv.k_s,
+                                    &kv.v_q,
+                                    &kv.v_s,
+                                    start_t,
+                                    total_t,
+                                    kv_dim,
+                                    n_kh,
+                                    kh,
+                                    hd,
+                                    attn_scale,
+                                    ao,
+                                );
                             }
                         }
                         prepare_x(&ao4[i], &mut xq4[i][..q_dim], &mut xs4[i][..bpr_q], &mut xb4[i][..bpr_q]);
@@ -2769,10 +3420,10 @@ impl Gemma3Engine {
         }
     }
 
-    /// Prefills prompt token IDs in contiguous chunks of up to 32 tokens per weight load.
+    /// Prefills prompt token IDs in contiguous chunks of up to 128 tokens per weight load.
     /// Leaves `self.scratch.out` holding the final normalized hidden state of the last token.
     pub fn prefill_batch32(&mut self, ids: &[u32]) {
-        const CHUNK: usize = 32;
+        const CHUNK: usize = 128;
         if ids.is_empty() {
             return;
         }
@@ -2859,9 +3510,10 @@ impl Gemma3Engine {
                 let use_cached_rope = half <= 256;
                 let mut rope_cos = [0.0f32; 256];
                 let mut rope_sin = [0.0f32; 256];
+                let is_sliding = self.cfg.is_sliding[l];
                 // Compact sliding-window KV cache once before the chunk so all t_len
                 // rows remain contiguous and immutable during parallel attention.
-                if self.cfg.is_sliding[l] && self.cfg.sliding_window > 0 {
+                if is_sliding && self.cfg.sliding_window > 0 {
                     let cap = self.cfg.sliding_window * kv_dim;
                     if self.k_cache[l].len() + t_len * kv_dim >= cap * 2 && self.k_cache[l].len() > cap {
                         let excess = self.k_cache[l].len() - cap;
@@ -2869,7 +3521,11 @@ impl Gemma3Engine {
                         self.v_cache[l].drain(0..excess);
                     }
                 }
-                let kv_before = self.k_cache[l].len() / kv_dim;
+                let kv_before = if is_sliding {
+                    self.k_cache[l].len() / kv_dim
+                } else {
+                    self.kv_q8[l].len_tokens()
+                };
                 for i in 0..t_len {
                     let pos = base_pos + i;
                     if use_cached_rope {
@@ -2902,11 +3558,15 @@ impl Gemma3Engine {
                             apply_rope(s, hd, pos, freqs);
                         }
                     }
-                    self.k_cache[l].extend_from_slice(ki);
-                    self.v_cache[l].extend_from_slice(&v[i * kv_dim..(i + 1) * kv_dim]);
+                    if is_sliding {
+                        self.k_cache[l].extend_from_slice(ki);
+                        self.v_cache[l].extend_from_slice(&v[i * kv_dim..(i + 1) * kv_dim]);
+                    } else {
+                        self.kv_q8[l].push_token(ki, &v[i * kv_dim..(i + 1) * kv_dim]);
+                    }
                 }
 
-                let window = if self.cfg.is_sliding[l] { self.cfg.sliding_window } else { 0 };
+                let window = if is_sliding { self.cfg.sliding_window } else { 0 };
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
                 let use_mt_prefill_attn = {
                     let nw = crate::mt::active_workers();
@@ -2927,8 +3587,18 @@ impl Gemma3Engine {
                         t.t_len.store(kv_before, Ordering::Relaxed);
                         t.stride.store(n_qh, Ordering::Relaxed);
                         t.out_stride.store(kv_dim, Ordering::Relaxed);
-                        t.w_data.store(self.k_cache[l].as_ptr() as usize, Ordering::Relaxed);
-                        t.w_scales.store(self.v_cache[l].as_ptr() as usize, Ordering::Relaxed);
+                        if is_sliding {
+                            t.multi_is_q8.store(0, Ordering::Relaxed);
+                            t.w_data.store(self.k_cache[l].as_ptr() as usize, Ordering::Relaxed);
+                            t.w_scales.store(self.v_cache[l].as_ptr() as usize, Ordering::Relaxed);
+                        } else {
+                            let kv = &self.kv_q8[l];
+                            t.multi_is_q8.store(1, Ordering::Relaxed);
+                            t.w_data.store(kv.k_q.as_ptr() as usize, Ordering::Relaxed);
+                            t.w_scales.store(kv.v_q.as_ptr() as usize, Ordering::Relaxed);
+                            t.multi_w_data[0].store(kv.k_s.as_ptr() as usize, Ordering::Relaxed);
+                            t.multi_w_data[1].store(kv.v_s.as_ptr() as usize, Ordering::Relaxed);
+                        }
                         t.xq.store(q.as_ptr() as usize, Ordering::Relaxed);
                         t.xs.store(attn_scale.to_bits() as usize, Ordering::Relaxed);
                         t.xb.store(window, Ordering::Relaxed);
@@ -2946,19 +3616,39 @@ impl Gemma3Engine {
                         let qi = &q[i * q_dim..(i + 1) * q_dim];
                         let aoi = &mut ao[i * q_dim..(i + 1) * q_dim];
                         for kh in 0..n_kh {
-                            online_softmax_gqa_f32(
-                                qi,
-                                &self.k_cache[l],
-                                &self.v_cache[l],
-                                start_t,
-                                row_total_t,
-                                kv_dim,
-                                kh,
-                                gqa,
-                                hd,
-                                attn_scale,
-                                aoi,
-                            );
+                            if is_sliding {
+                                online_softmax_gqa_f32(
+                                    qi,
+                                    &self.k_cache[l],
+                                    &self.v_cache[l],
+                                    start_t,
+                                    row_total_t,
+                                    kv_dim,
+                                    kh,
+                                    gqa,
+                                    hd,
+                                    attn_scale,
+                                    aoi,
+                                );
+                            } else {
+                                let kv = &self.kv_q8[l];
+                                online_softmax_gqa_q8_slices(
+                                    qi,
+                                    &kv.k_q,
+                                    &kv.k_s,
+                                    &kv.v_q,
+                                    &kv.v_s,
+                                    start_t,
+                                    row_total_t,
+                                    kv_dim,
+                                    n_kh,
+                                    kh,
+                                    gqa,
+                                    hd,
+                                    attn_scale,
+                                    aoi,
+                                );
+                            }
                         }
                     }
                 }
@@ -3327,20 +4017,39 @@ pub fn mt_exec_attn(scores: &mut Vec<f32>) {
         let total_t = t.t_len.load(Ordering::Relaxed);
         let start_t = t.stride.load(Ordering::Relaxed);
         let kv_dim = t.out_stride.load(Ordering::Relaxed);
-        let k_cache = core::slice::from_raw_parts(t.w_data.load(Ordering::Relaxed) as *const f32, total_t * kv_dim);
-        let v_cache = core::slice::from_raw_parts(t.w_scales.load(Ordering::Relaxed) as *const f32, total_t * kv_dim);
+        let is_q8 = t.multi_is_q8.load(Ordering::Relaxed) != 0;
+        let n_kh = n_qh / gqa;
         let q = core::slice::from_raw_parts(t.xq.load(Ordering::Relaxed) as *const f32, n_qh * hd);
         let attn_scale = f32::from_bits(t.xs.load(Ordering::Relaxed) as u32);
         let out_ptr = t.out.load(Ordering::Relaxed) as *mut f32;
-        loop {
-            let qh = t.next_row.fetch_add(1, Ordering::Relaxed);
-            if qh >= n_qh {
-                break;
+        if is_q8 {
+            let k_q = core::slice::from_raw_parts(t.w_data.load(Ordering::Relaxed) as *const i8, total_t * kv_dim);
+            let v_q = core::slice::from_raw_parts(t.w_scales.load(Ordering::Relaxed) as *const i8, total_t * kv_dim);
+            let k_s = core::slice::from_raw_parts(t.multi_w_data[0].load(Ordering::Relaxed) as *const f32, total_t * n_kh);
+            let v_s = core::slice::from_raw_parts(t.multi_w_data[1].load(Ordering::Relaxed) as *const f32, total_t * n_kh);
+            loop {
+                let qh = t.next_row.fetch_add(1, Ordering::Relaxed);
+                if qh >= n_qh {
+                    break;
+                }
+                let kh = qh / gqa;
+                let qs = &q[qh * hd..(qh + 1) * hd];
+                let ao = core::slice::from_raw_parts_mut(out_ptr.add(qh * hd), hd);
+                online_softmax_attn_q8(qs, k_q, k_s, v_q, v_s, start_t, total_t, kv_dim, n_kh, kh, hd, attn_scale, ao);
             }
-            let kh = qh / gqa;
-            let qs = &q[qh * hd..(qh + 1) * hd];
-            let ao = core::slice::from_raw_parts_mut(out_ptr.add(qh * hd), hd);
-            online_softmax_attn_f32(qs, k_cache, v_cache, start_t, total_t, kv_dim, kh, hd, attn_scale, ao);
+        } else {
+            let k_cache = core::slice::from_raw_parts(t.w_data.load(Ordering::Relaxed) as *const f32, total_t * kv_dim);
+            let v_cache = core::slice::from_raw_parts(t.w_scales.load(Ordering::Relaxed) as *const f32, total_t * kv_dim);
+            loop {
+                let qh = t.next_row.fetch_add(1, Ordering::Relaxed);
+                if qh >= n_qh {
+                    break;
+                }
+                let kh = qh / gqa;
+                let qs = &q[qh * hd..(qh + 1) * hd];
+                let ao = core::slice::from_raw_parts_mut(out_ptr.add(qh * hd), hd);
+                online_softmax_attn_f32(qs, k_cache, v_cache, start_t, total_t, kv_dim, kh, hd, attn_scale, ao);
+            }
         }
     }
 }
@@ -3356,32 +4065,57 @@ pub fn mt_exec_prefill_attn() {
         let kv_before = t.t_len.load(Ordering::Relaxed);
         let n_qh = t.stride.load(Ordering::Relaxed);
         let kv_dim = t.out_stride.load(Ordering::Relaxed);
+        let is_q8 = t.multi_is_q8.load(Ordering::Relaxed) != 0;
         let max_t = kv_before + t_len;
         let q_dim = n_qh * hd;
-        let k_cache = core::slice::from_raw_parts(t.w_data.load(Ordering::Relaxed) as *const f32, max_t * kv_dim);
-        let v_cache = core::slice::from_raw_parts(t.w_scales.load(Ordering::Relaxed) as *const f32, max_t * kv_dim);
         let q = core::slice::from_raw_parts(t.xq.load(Ordering::Relaxed) as *const f32, t_len * q_dim);
         let attn_scale = f32::from_bits(t.xs.load(Ordering::Relaxed) as u32);
         let window = t.xb.load(Ordering::Relaxed);
         let out_ptr = t.out.load(Ordering::Relaxed) as *mut f32;
         let n_kh = n_qh / gqa;
         let total_items = t_len * n_kh;
-        loop {
-            let item = t.next_row.fetch_add(1, Ordering::Relaxed);
-            if item >= total_items {
-                break;
+        if is_q8 {
+            let k_q = core::slice::from_raw_parts(t.w_data.load(Ordering::Relaxed) as *const i8, max_t * kv_dim);
+            let v_q = core::slice::from_raw_parts(t.w_scales.load(Ordering::Relaxed) as *const i8, max_t * kv_dim);
+            let k_s = core::slice::from_raw_parts(t.multi_w_data[0].load(Ordering::Relaxed) as *const f32, max_t * n_kh);
+            let v_s = core::slice::from_raw_parts(t.multi_w_data[1].load(Ordering::Relaxed) as *const f32, max_t * n_kh);
+            loop {
+                let item = t.next_row.fetch_add(1, Ordering::Relaxed);
+                if item >= total_items {
+                    break;
+                }
+                let i = item / n_kh;
+                let kh = item % n_kh;
+                let row_total_t = kv_before + i + 1;
+                let start_t = if window > 0 && row_total_t > window {
+                    row_total_t - window
+                } else {
+                    0
+                };
+                let qi = &q[i * q_dim..(i + 1) * q_dim];
+                let aoi = core::slice::from_raw_parts_mut(out_ptr.add(i * q_dim), q_dim);
+                online_softmax_gqa_q8_slices(qi, k_q, k_s, v_q, v_s, start_t, row_total_t, kv_dim, n_kh, kh, gqa, hd, attn_scale, aoi);
             }
-            let i = item / n_kh;
-            let kh = item % n_kh;
-            let row_total_t = kv_before + i + 1;
-            let start_t = if window > 0 && row_total_t > window {
-                row_total_t - window
-            } else {
-                0
-            };
-            let qi = &q[i * q_dim..(i + 1) * q_dim];
-            let aoi = core::slice::from_raw_parts_mut(out_ptr.add(i * q_dim), q_dim);
-            online_softmax_gqa_f32(qi, k_cache, v_cache, start_t, row_total_t, kv_dim, kh, gqa, hd, attn_scale, aoi);
+        } else {
+            let k_cache = core::slice::from_raw_parts(t.w_data.load(Ordering::Relaxed) as *const f32, max_t * kv_dim);
+            let v_cache = core::slice::from_raw_parts(t.w_scales.load(Ordering::Relaxed) as *const f32, max_t * kv_dim);
+            loop {
+                let item = t.next_row.fetch_add(1, Ordering::Relaxed);
+                if item >= total_items {
+                    break;
+                }
+                let i = item / n_kh;
+                let kh = item % n_kh;
+                let row_total_t = kv_before + i + 1;
+                let start_t = if window > 0 && row_total_t > window {
+                    row_total_t - window
+                } else {
+                    0
+                };
+                let qi = &q[i * q_dim..(i + 1) * q_dim];
+                let aoi = core::slice::from_raw_parts_mut(out_ptr.add(i * q_dim), q_dim);
+                online_softmax_gqa_f32(qi, k_cache, v_cache, start_t, row_total_t, kv_dim, kh, gqa, hd, attn_scale, aoi);
+            }
         }
     }
 }
