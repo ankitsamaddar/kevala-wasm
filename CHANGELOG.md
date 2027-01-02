@@ -2,6 +2,16 @@
 
 All notable changes to `kevala-wasm` are documented in this file.
 
+## v0.2.11-wasm (2027-01-02)
+
+### Performance
+- perf(gemma3): dedup RoPE sin_cos, simd128 rms_norm_gemma, and MT decode attention (`abced75`, ankit)
+
+### Documentation
+- docs: update CHANGELOG.md for v0.2.10-wasm (`b32a752`, github-actions[bot])
+
+**Full Changelog:** https://github.com/ankitsamaddar/kevala-wasm/compare/v0.2.10-wasm...v0.2.11-wasm
+
 ## v0.2.10-wasm (2027-01-02)
 
 ### Performance
