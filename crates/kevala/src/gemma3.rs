@@ -522,6 +522,139 @@ fn online_softmax_attn_f32(
     }
 }
 
+/// Fused 4-query-head dot product against one shared KV head vector `k`.
+/// Loads each `v128` of `k` ONCE and accumulates 4 independent dot products in parallel
+/// (4x fewer K loads and 4x ILP on Gemma 3 GQA-4 global attention).
+#[inline]
+fn dot_f32_gqa4(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[f32]) -> (f32, f32, f32, f32) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let n = k.len();
+        let mut a0 = f32x4_splat(0.0);
+        let mut a1 = f32x4_splat(0.0);
+        let mut a2 = f32x4_splat(0.0);
+        let mut a3 = f32x4_splat(0.0);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let vk = v128_load(k.as_ptr().add(i) as *const v128);
+            let vq0 = v128_load(q0.as_ptr().add(i) as *const v128);
+            let vq1 = v128_load(q1.as_ptr().add(i) as *const v128);
+            let vq2 = v128_load(q2.as_ptr().add(i) as *const v128);
+            let vq3 = v128_load(q3.as_ptr().add(i) as *const v128);
+            #[cfg(target_feature = "relaxed-simd")]
+            {
+                a0 = f32x4_relaxed_madd(vq0, vk, a0);
+                a1 = f32x4_relaxed_madd(vq1, vk, a1);
+                a2 = f32x4_relaxed_madd(vq2, vk, a2);
+                a3 = f32x4_relaxed_madd(vq3, vk, a3);
+            }
+            #[cfg(not(target_feature = "relaxed-simd"))]
+            {
+                a0 = f32x4_add(a0, f32x4_mul(vq0, vk));
+                a1 = f32x4_add(a1, f32x4_mul(vq1, vk));
+                a2 = f32x4_add(a2, f32x4_mul(vq2, vk));
+                a3 = f32x4_add(a3, f32x4_mul(vq3, vk));
+            }
+            i += 4;
+        }
+        #[inline(always)]
+        unsafe fn hsum(acc: v128) -> f32 {
+            let s1 = f32x4_add(acc, i32x4_shuffle::<2, 3, 0, 1>(acc, acc));
+            f32x4_extract_lane::<0>(f32x4_add(s1, i32x4_shuffle::<1, 0, 3, 2>(s1, s1)))
+        }
+        let (mut s0, mut s1, mut s2, mut s3) = (hsum(a0), hsum(a1), hsum(a2), hsum(a3));
+        while i < n {
+            let kv = k[i];
+            s0 += q0[i] * kv;
+            s1 += q1[i] * kv;
+            s2 += q2[i] * kv;
+            s3 += q3[i] * kv;
+            i += 1;
+        }
+        (s0, s1, s2, s3)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for i in 0..k.len() {
+            let kv = k[i];
+            s0 += q0[i] * kv;
+            s1 += q1[i] * kv;
+            s2 += q2[i] * kv;
+            s3 += q3[i] * kv;
+        }
+        (s0, s1, s2, s3)
+    }
+}
+
+/// Fused 4-query-head axpy against one shared V head vector `v`.
+/// Loads each `v128` of `v` ONCE and updates all 4 output heads in parallel.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn axpy_f32_gqa4(
+    ao0: &mut [f32],
+    ao1: &mut [f32],
+    ao2: &mut [f32],
+    ao3: &mut [f32],
+    w0: f32,
+    w1: f32,
+    w2: f32,
+    w3: f32,
+    v: &[f32],
+) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let n = v.len();
+        let vw0 = f32x4_splat(w0);
+        let vw1 = f32x4_splat(w1);
+        let vw2 = f32x4_splat(w2);
+        let vw3 = f32x4_splat(w3);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let vv = v128_load(v.as_ptr().add(i) as *const v128);
+            let d0 = v128_load(ao0.as_ptr().add(i) as *const v128);
+            let d1 = v128_load(ao1.as_ptr().add(i) as *const v128);
+            let d2 = v128_load(ao2.as_ptr().add(i) as *const v128);
+            let d3 = v128_load(ao3.as_ptr().add(i) as *const v128);
+            #[cfg(target_feature = "relaxed-simd")]
+            {
+                v128_store(ao0.as_mut_ptr().add(i) as *mut v128, f32x4_relaxed_madd(vw0, vv, d0));
+                v128_store(ao1.as_mut_ptr().add(i) as *mut v128, f32x4_relaxed_madd(vw1, vv, d1));
+                v128_store(ao2.as_mut_ptr().add(i) as *mut v128, f32x4_relaxed_madd(vw2, vv, d2));
+                v128_store(ao3.as_mut_ptr().add(i) as *mut v128, f32x4_relaxed_madd(vw3, vv, d3));
+            }
+            #[cfg(not(target_feature = "relaxed-simd"))]
+            {
+                v128_store(ao0.as_mut_ptr().add(i) as *mut v128, f32x4_add(d0, f32x4_mul(vw0, vv)));
+                v128_store(ao1.as_mut_ptr().add(i) as *mut v128, f32x4_add(d1, f32x4_mul(vw1, vv)));
+                v128_store(ao2.as_mut_ptr().add(i) as *mut v128, f32x4_add(d2, f32x4_mul(vw2, vv)));
+                v128_store(ao3.as_mut_ptr().add(i) as *mut v128, f32x4_add(d3, f32x4_mul(vw3, vv)));
+            }
+            i += 4;
+        }
+        while i < n {
+            let vv = v[i];
+            ao0[i] += w0 * vv;
+            ao1[i] += w1 * vv;
+            ao2[i] += w2 * vv;
+            ao3[i] += w3 * vv;
+            i += 1;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for i in 0..v.len() {
+            let vv = v[i];
+            ao0[i] += w0 * vv;
+            ao1[i] += w1 * vv;
+            ao2[i] += w2 * vv;
+            ao3[i] += w3 * vv;
+        }
+    }
+}
+
 /// Block-tiled GQA online-softmax attention over `f32` KV cache for all query heads
 /// `[kh * gqa .. (kh + 1) * gqa)` sharing one KV head `kh`.
 /// Loads each `K[ti]` and `V[ti]` vector ONCE per `gqa` query heads (4x fewer DRAM reads on Gemma 3).
@@ -561,7 +694,86 @@ fn online_softmax_gqa_f32(
         return;
     }
 
-    const TILE: usize = 64;
+    const TILE: usize = 128;
+    if gqa == 4 {
+        let q0 = &q_token[q_start * hd..(q_start + 1) * hd];
+        let q1 = &q_token[(q_start + 1) * hd..(q_start + 2) * hd];
+        let q2 = &q_token[(q_start + 2) * hd..(q_start + 3) * hd];
+        let q3 = &q_token[(q_start + 3) * hd..(q_start + 4) * hd];
+        let ao_slice = &mut ao_token[q_start * hd..(q_start + 4) * hd];
+        ao_slice.fill(0.0);
+        let (ao0, rest) = ao_slice.split_at_mut(hd);
+        let (ao1, rest) = rest.split_at_mut(hd);
+        let (ao2, ao3) = rest.split_at_mut(hd);
+
+        let mut ts0 = [0.0f32; TILE];
+        let mut ts1 = [0.0f32; TILE];
+        let mut ts2 = [0.0f32; TILE];
+        let mut ts3 = [0.0f32; TILE];
+        let (mut m0, mut m1, mut m2, mut m3) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let (mut e0, mut e1, mut e2, mut e3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
+        let mut base = start_t;
+        while base < total_t {
+            let end = (base + TILE).min(total_t);
+            let n = end - base;
+            let (mut tm0, mut tm1, mut tm2, mut tm3) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for j in 0..n {
+                let off = (base + j) * kv_dim + kh * hd;
+                let (s0, s1, s2, s3) = dot_f32_gqa4(q0, q1, q2, q3, &k_cache[off..off + hd]);
+                let (s0, s1, s2, s3) = (s0 * attn_scale, s1 * attn_scale, s2 * attn_scale, s3 * attn_scale);
+                ts0[j] = s0;
+                ts1[j] = s1;
+                ts2[j] = s2;
+                ts3[j] = s3;
+                if s0 > tm0 { tm0 = s0; }
+                if s1 > tm1 { tm1 = s1; }
+                if s2 > tm2 { tm2 = s2; }
+                if s3 > tm3 { tm3 = s3; }
+            }
+            if tm0 > m0 {
+                let c = if m0 == f32::NEG_INFINITY { 0.0 } else { (m0 - tm0).exp() };
+                m0 = tm0;
+                if c != 0.0 { e0 *= c; scale_f32_slice(ao0, c); }
+            }
+            if tm1 > m1 {
+                let c = if m1 == f32::NEG_INFINITY { 0.0 } else { (m1 - tm1).exp() };
+                m1 = tm1;
+                if c != 0.0 { e1 *= c; scale_f32_slice(ao1, c); }
+            }
+            if tm2 > m2 {
+                let c = if m2 == f32::NEG_INFINITY { 0.0 } else { (m2 - tm2).exp() };
+                m2 = tm2;
+                if c != 0.0 { e2 *= c; scale_f32_slice(ao2, c); }
+            }
+            if tm3 > m3 {
+                let c = if m3 == f32::NEG_INFINITY { 0.0 } else { (m3 - tm3).exp() };
+                m3 = tm3;
+                if c != 0.0 { e3 *= c; scale_f32_slice(ao3, c); }
+            }
+            for j in 0..n {
+                let d0 = ts0[j] - m0;
+                let d1 = ts1[j] - m1;
+                let d2 = ts2[j] - m2;
+                let d3 = ts3[j] - m3;
+                let w0 = if d0 > -18.5 { let w = d0.exp(); e0 += w; w } else { 0.0 };
+                let w1 = if d1 > -18.5 { let w = d1.exp(); e1 += w; w } else { 0.0 };
+                let w2 = if d2 > -18.5 { let w = d2.exp(); e2 += w; w } else { 0.0 };
+                let w3 = if d3 > -18.5 { let w = d3.exp(); e3 += w; w } else { 0.0 };
+                if w0 != 0.0 || w1 != 0.0 || w2 != 0.0 || w3 != 0.0 {
+                    let off = (base + j) * kv_dim + kh * hd;
+                    axpy_f32_gqa4(ao0, ao1, ao2, ao3, w0, w1, w2, w3, &v_cache[off..off + hd]);
+                }
+            }
+            base = end;
+        }
+        if e0 > 0.0 { scale_f32_slice(ao0, 1.0 / e0); }
+        if e1 > 0.0 { scale_f32_slice(ao1, 1.0 / e1); }
+        if e2 > 0.0 { scale_f32_slice(ao2, 1.0 / e2); }
+        if e3 > 0.0 { scale_f32_slice(ao3, 1.0 / e3); }
+        return;
+    }
+
     const MAX_GQA: usize = 8;
     debug_assert!(gqa <= MAX_GQA);
 
