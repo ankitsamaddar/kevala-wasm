@@ -1749,9 +1749,15 @@ impl Gemma3Engine {
             let lw = &self.layers[l];
             rms_norm_gemma(&sc.x, self.store.f32s(&lw.input_ln), eps, &mut sc.norm_buf);
             prepare_x(&sc.norm_buf, &mut sc.xq[..h], &mut sc.xs[..bpr_h], &mut sc.xb[..bpr_h]);
-            matvec_preq(&self.store, &lw.q_proj, &sc.norm_buf, &sc.xq[..h], &sc.xs[..bpr_h], &sc.xb[..bpr_h], &mut sc.q);
-            matvec_preq(&self.store, &lw.k_proj, &sc.norm_buf, &sc.xq[..h], &sc.xs[..bpr_h], &sc.xb[..bpr_h], &mut sc.k);
-            matvec_preq(&self.store, &lw.v_proj, &sc.norm_buf, &sc.xq[..h], &sc.xs[..bpr_h], &sc.xb[..bpr_h], &mut sc.v);
+            matvec_multi_preq(
+                &self.store,
+                &[&lw.q_proj, &lw.k_proj, &lw.v_proj],
+                &sc.norm_buf,
+                &sc.xq[..h],
+                &sc.xs[..bpr_h],
+                &sc.xb[..bpr_h],
+                &mut [&mut sc.q, &mut sc.k, &mut sc.v],
+            );
 
             let qn = self.store.f32s(&lw.q_norm);
             let kn = self.store.f32s(&lw.k_norm);
@@ -1820,8 +1826,15 @@ impl Gemma3Engine {
 
             rms_norm_gemma(&sc.x, self.store.f32s(&lw.pre_ff_ln), eps, &mut sc.norm_buf);
             prepare_x(&sc.norm_buf, &mut sc.xq[..h], &mut sc.xs[..bpr_h], &mut sc.xb[..bpr_h]);
-            matvec_preq(&self.store, &lw.gate_proj, &sc.norm_buf, &sc.xq[..h], &sc.xs[..bpr_h], &sc.xb[..bpr_h], &mut sc.gate);
-            matvec_preq(&self.store, &lw.up_proj, &sc.norm_buf, &sc.xq[..h], &sc.xs[..bpr_h], &sc.xb[..bpr_h], &mut sc.up);
+            matvec_multi_preq(
+                &self.store,
+                &[&lw.gate_proj, &lw.up_proj],
+                &sc.norm_buf,
+                &sc.xq[..h],
+                &sc.xs[..bpr_h],
+                &sc.xb[..bpr_h],
+                &mut [&mut sc.gate, &mut sc.up],
+            );
             for i in 0..inter {
                 sc.gate[i] = gelu_pytorch_tanh(sc.gate[i]) * sc.up[i];
             }
@@ -2256,9 +2269,16 @@ impl Gemma3Engine {
                 let xqr = &xq[..t_len * h];
                 let xsr = &xs[..t_len * bpr_h];
                 let xbr = &xb[..t_len * bpr_h];
-                matmul_batch_preq(&self.store, &lw.q_proj, t_len, nr, xqr, xsr, xbr, &mut q[..t_len * q_dim]);
-                matmul_batch_preq(&self.store, &lw.k_proj, t_len, nr, xqr, xsr, xbr, &mut k[..t_len * kv_dim]);
-                matmul_batch_preq(&self.store, &lw.v_proj, t_len, nr, xqr, xsr, xbr, &mut v[..t_len * kv_dim]);
+                matmul_batch_multi_preq(
+                    &self.store,
+                    &[&lw.q_proj, &lw.k_proj, &lw.v_proj],
+                    t_len,
+                    nr,
+                    xqr,
+                    xsr,
+                    xbr,
+                    &mut [&mut q[..t_len * q_dim], &mut k[..t_len * kv_dim], &mut v[..t_len * kv_dim]],
+                );
 
                 let qn = self.store.f32s(&lw.q_norm);
                 let kn = self.store.f32s(&lw.k_norm);
@@ -2359,8 +2379,16 @@ impl Gemma3Engine {
                 let xqr = &xq[..t_len * h];
                 let xsr = &xs[..t_len * bpr_h];
                 let xbr = &xb[..t_len * bpr_h];
-                matmul_batch_preq(&self.store, &lw.gate_proj, t_len, nr, xqr, xsr, xbr, &mut gbuf[..t_len * inter]);
-                matmul_batch_preq(&self.store, &lw.up_proj, t_len, nr, xqr, xsr, xbr, &mut ubuf[..t_len * inter]);
+                matmul_batch_multi_preq(
+                    &self.store,
+                    &[&lw.gate_proj, &lw.up_proj],
+                    t_len,
+                    nr,
+                    xqr,
+                    xsr,
+                    xbr,
+                    &mut [&mut gbuf[..t_len * inter], &mut ubuf[..t_len * inter]],
+                );
                 for i in 0..t_len {
                     let gi = &mut gbuf[i * inter..(i + 1) * inter];
                     let ui = &ubuf[i * inter..(i + 1) * inter];
@@ -2570,8 +2598,183 @@ pub fn mt_exec_job(tid: usize, n_total: usize) {
                 t.argmax_id[tid].store(best_id, Ordering::Relaxed);
                 t.argmax_val[tid].store(best_val.to_bits(), Ordering::Relaxed);
             }
+            crate::mt::JOB_MULTI_MATVEC | crate::mt::JOB_MULTI_BATCH => {
+                let is_batch = kind == crate::mt::JOB_MULTI_BATCH;
+                let is_q8 = t.multi_is_q8.load(Ordering::Relaxed) != 0;
+                let count = t.multi_count.load(Ordering::Relaxed) as usize;
+                let block = t.block.load(Ordering::Relaxed);
+                let t_len = t.t_len.load(Ordering::Relaxed);
+                let xq_stride = t.stride.load(Ordering::Relaxed);
+                let mut mrows = [0usize; 3];
+                let mut mchunks = [0usize; 3];
+                let mut total_rows = 0usize;
+                for p in 0..count {
+                    mrows[p] = t.multi_rows[p].load(Ordering::Relaxed);
+                    total_rows += mrows[p];
+                }
+                let chunk = crate::mt::pick_chunk_rows(total_rows, n_total);
+                let mut total_chunks = 0usize;
+                for p in 0..count {
+                    mchunks[p] = (mrows[p] + chunk - 1) / chunk;
+                    total_chunks += mchunks[p];
+                }
+                loop {
+                    let gc = t.next_row.fetch_add(1, Ordering::Relaxed);
+                    if gc >= total_chunks {
+                        break;
+                    }
+                    let mut c = gc;
+                    let mut p = 0usize;
+                    while p < count && c >= mchunks[p] {
+                        c -= mchunks[p];
+                        p += 1;
+                    }
+                    if p >= count {
+                        break;
+                    }
+                    let pr = mrows[p];
+                    let r0 = c * chunk;
+                    let r1 = (r0 + chunk).min(pr);
+                    let wd = t.multi_w_data[p].load(Ordering::Relaxed);
+                    let ws = t.multi_w_scales[p].load(Ordering::Relaxed);
+                    let op = t.multi_out[p].load(Ordering::Relaxed) as *mut f32;
+                    if is_q8 {
+                        let sb_per_row = cols / block;
+                        let q = core::slice::from_raw_parts(wd as *const i8, pr * cols);
+                        let scales = core::slice::from_raw_parts(ws as *const f32, pr * sb_per_row);
+                        if is_batch {
+                            let xq = core::slice::from_raw_parts(xq_p, t_len * xq_stride);
+                            let xs = core::slice::from_raw_parts(xs_p, t_len * bpr);
+                            let out = core::slice::from_raw_parts_mut(op, t_len * pr);
+                            q_simd::matmul_q8_batch_rows(q, scales, r0, r1, cols, block, t_len, xq, xs, xq_stride, out, pr);
+                        } else {
+                            let xq = core::slice::from_raw_parts(xq_p, cols);
+                            let xs = core::slice::from_raw_parts(xs_p, bpr);
+                            let out = core::slice::from_raw_parts_mut(op, pr);
+                            q_simd::matvec_q8_preq_rows(q, scales, r0, r1, cols, block, xq, xs, out);
+                        }
+                    } else {
+                        let data = core::slice::from_raw_parts(wd as *const u8, pr * bpr * 16);
+                        let scales = core::slice::from_raw_parts(ws as *const f32, pr * bpr);
+                        if is_batch {
+                            let xq = core::slice::from_raw_parts(xq_p, t_len * xq_stride);
+                            let xs = core::slice::from_raw_parts(xs_p, t_len * bpr);
+                            let xb = core::slice::from_raw_parts(xb_p, t_len * bpr);
+                            let out = core::slice::from_raw_parts_mut(op, t_len * pr);
+                            q_simd::matmul_q4_0_batch_rows(data, scales, r0, r1, cols, t_len, xq, xs, xb, xq_stride, out, pr);
+                        } else {
+                            let xq = core::slice::from_raw_parts(xq_p, cols);
+                            let xs = core::slice::from_raw_parts(xs_p, bpr);
+                            let xb = core::slice::from_raw_parts(xb_p, bpr);
+                            let out = core::slice::from_raw_parts_mut(op, pr);
+                            q_simd::matvec_q4_0_preq_rows(data, scales, r0, r1, cols, xq, xs, xb, out);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
+    }
+}
+
+fn matvec_multi_preq(
+    store: &Store,
+    ts: &[&TensorInfo],
+    x: &[f32],
+    xq: &[i8],
+    xs: &[f32],
+    xb: &[f32],
+    outs: &mut [&mut [f32]],
+) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+    {
+        let nw = crate::mt::active_workers();
+        if nw > 0 && ts.len() >= 2 && ts.len() <= 3 {
+            let dt = ts[0].dtype;
+            let cols = ts[0].cols();
+            let same_dt = ts.iter().all(|t| t.dtype == dt && t.cols() == cols);
+            if same_dt && (dt == DType::Q4_0 || (dt == DType::Q8 && ts.iter().all(|t| t.block == ts[0].block && t.block % 32 == 0))) {
+                use core::sync::atomic::Ordering;
+                let tk = &crate::mt::TASK;
+                tk.kind.store(crate::mt::JOB_MULTI_MATVEC, Ordering::Relaxed);
+                tk.multi_count.store(ts.len() as u32, Ordering::Relaxed);
+                tk.multi_is_q8.store(if dt == DType::Q8 { 1 } else { 0 }, Ordering::Relaxed);
+                tk.cols.store(cols, Ordering::Relaxed);
+                tk.block.store(ts[0].block, Ordering::Relaxed);
+                tk.xq.store(xq.as_ptr() as usize, Ordering::Relaxed);
+                tk.xs.store(xs.as_ptr() as usize, Ordering::Relaxed);
+                tk.xb.store(xb.as_ptr() as usize, Ordering::Relaxed);
+                for i in 0..ts.len() {
+                    tk.multi_rows[i].store(ts[i].rows(), Ordering::Relaxed);
+                    if dt == DType::Q4_0 {
+                        let (data, scales, _, _, _) = store.q4_0_view(ts[i]);
+                        tk.multi_w_data[i].store(data.as_ptr() as usize, Ordering::Relaxed);
+                        tk.multi_w_scales[i].store(scales.as_ptr() as usize, Ordering::Relaxed);
+                    } else if let crate::kernels::Mat::Q8 { q, scales, .. } = store.mat(ts[i]) {
+                        tk.multi_w_data[i].store(q.as_ptr() as usize, Ordering::Relaxed);
+                        tk.multi_w_scales[i].store(scales.as_ptr() as usize, Ordering::Relaxed);
+                    }
+                    tk.multi_out[i].store(outs[i].as_mut_ptr() as usize, Ordering::Relaxed);
+                }
+                crate::mt::dispatch_and_wait(nw);
+                return;
+            }
+        }
+    }
+    for i in 0..ts.len() {
+        matvec_preq(store, ts[i], x, xq, xs, xb, outs[i]);
+    }
+}
+
+fn matmul_batch_multi_preq(
+    store: &Store,
+    ts: &[&TensorInfo],
+    t_len: usize,
+    x: &[f32],
+    xq: &[i8],
+    xs: &[f32],
+    xb: &[f32],
+    outs: &mut [&mut [f32]],
+) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+    {
+        let nw = crate::mt::active_workers();
+        if nw > 0 && ts.len() >= 2 && ts.len() <= 3 {
+            let dt = ts[0].dtype;
+            let cols = ts[0].cols();
+            let same_dt = ts.iter().all(|t| t.dtype == dt && t.cols() == cols);
+            if same_dt && (dt == DType::Q4_0 || (dt == DType::Q8 && ts.iter().all(|t| t.block == ts[0].block && t.block % 32 == 0))) {
+                use core::sync::atomic::Ordering;
+                let tk = &crate::mt::TASK;
+                tk.kind.store(crate::mt::JOB_MULTI_BATCH, Ordering::Relaxed);
+                tk.multi_count.store(ts.len() as u32, Ordering::Relaxed);
+                tk.multi_is_q8.store(if dt == DType::Q8 { 1 } else { 0 }, Ordering::Relaxed);
+                tk.cols.store(cols, Ordering::Relaxed);
+                tk.block.store(ts[0].block, Ordering::Relaxed);
+                tk.t_len.store(t_len, Ordering::Relaxed);
+                tk.stride.store(cols, Ordering::Relaxed);
+                tk.xq.store(xq.as_ptr() as usize, Ordering::Relaxed);
+                tk.xs.store(xs.as_ptr() as usize, Ordering::Relaxed);
+                tk.xb.store(xb.as_ptr() as usize, Ordering::Relaxed);
+                for i in 0..ts.len() {
+                    tk.multi_rows[i].store(ts[i].rows(), Ordering::Relaxed);
+                    if dt == DType::Q4_0 {
+                        let (data, scales, _, _, _) = store.q4_0_view(ts[i]);
+                        tk.multi_w_data[i].store(data.as_ptr() as usize, Ordering::Relaxed);
+                        tk.multi_w_scales[i].store(scales.as_ptr() as usize, Ordering::Relaxed);
+                    } else if let crate::kernels::Mat::Q8 { q, scales, .. } = store.mat(ts[i]) {
+                        tk.multi_w_data[i].store(q.as_ptr() as usize, Ordering::Relaxed);
+                        tk.multi_w_scales[i].store(scales.as_ptr() as usize, Ordering::Relaxed);
+                    }
+                    tk.multi_out[i].store(outs[i].as_mut_ptr() as usize, Ordering::Relaxed);
+                }
+                crate::mt::dispatch_and_wait(nw);
+                return;
+            }
+        }
+    }
+    for i in 0..ts.len() {
+        matmul_batch_preq(store, ts[i], t_len, x, xq, xs, xb, outs[i]);
     }
 }
 

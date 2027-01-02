@@ -22,6 +22,8 @@ pub const JOB_Q8_BATCH: u32 = 4;
 pub const JOB_Q4_ARGMAX: u32 = 5;
 pub const JOB_Q8_ARGMAX: u32 = 6;
 pub const JOB_KERNELS_Q8: u32 = 7;
+pub const JOB_MULTI_MATVEC: u32 = 8;
+pub const JOB_MULTI_BATCH: u32 = 9;
 
 #[repr(C, align(64))]
 pub struct Task {
@@ -46,6 +48,12 @@ pub struct Task {
     pub xb: AtomicUsize,
     pub out: AtomicUsize,
     pub next_row: AtomicUsize,
+    pub multi_count: AtomicU32,
+    pub multi_is_q8: AtomicU32,
+    pub multi_rows: [AtomicUsize; 3],
+    pub multi_w_data: [AtomicUsize; 3],
+    pub multi_w_scales: [AtomicUsize; 3],
+    pub multi_out: [AtomicUsize; 3],
     pub argmax_id: [AtomicU32; MAX_THREADS],
     pub argmax_val: [AtomicU32; MAX_THREADS],
 }
@@ -76,6 +84,12 @@ impl Task {
             xb: ZUS,
             out: ZUS,
             next_row: ZUS,
+            multi_count: Z32,
+            multi_is_q8: Z32,
+            multi_rows: [ZUS; 3],
+            multi_w_data: [ZUS; 3],
+            multi_w_scales: [ZUS; 3],
+            multi_out: [ZUS; 3],
             argmax_id: [Z32; MAX_THREADS],
             argmax_val: [Z32; MAX_THREADS],
         }
