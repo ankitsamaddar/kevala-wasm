@@ -26,6 +26,9 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-wasm-mt-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Run Rust unit tests (kevala)
+        run: cargo +nightly test -p kevala --lib -- --test-threads=1
+
       - name: Build shared-memory simd128 MT (.wasm)
         env:
           RUSTFLAGS: >-
