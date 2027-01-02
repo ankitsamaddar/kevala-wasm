@@ -332,6 +332,31 @@ fn apply_rope_cached(v: &mut [f32], head_dim: usize, cos: &[f32], sin: &[f32]) {
     }
 }
 
+/// Appends one K/V token vector and keeps sliding-window caches contiguous and
+/// bounded (at most `2 * window` tokens, compacted once every `window` tokens)
+/// so 32K context never retains expired local-layer entries.
+#[inline]
+fn push_kv(
+    k_cache: &mut Vec<f32>,
+    v_cache: &mut Vec<f32>,
+    k: &[f32],
+    v: &[f32],
+    is_sliding: bool,
+    window: usize,
+    kv_dim: usize,
+) {
+    k_cache.extend_from_slice(k);
+    v_cache.extend_from_slice(v);
+    if is_sliding && window > 0 {
+        let cap = window * kv_dim;
+        if k_cache.len() >= cap * 2 {
+            let excess = k_cache.len() - cap;
+            k_cache.drain(0..excess);
+            v_cache.drain(0..excess);
+        }
+    }
+}
+
 #[inline]
 fn dot_f32_slice(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1858,8 +1883,15 @@ impl Gemma3Engine {
                 }
             }
 
-            self.k_cache[l].extend_from_slice(&sc.k);
-            self.v_cache[l].extend_from_slice(&sc.v);
+            push_kv(
+                &mut self.k_cache[l],
+                &mut self.v_cache[l],
+                &sc.k,
+                &sc.v,
+                self.cfg.is_sliding[l],
+                self.cfg.sliding_window,
+                kv_dim,
+            );
             let total_t = self.k_cache[l].len() / kv_dim;
             let start_t = if self.cfg.is_sliding[l] && total_t > self.cfg.sliding_window {
                 total_t - self.cfg.sliding_window
@@ -2191,22 +2223,49 @@ impl Gemma3Engine {
                         &self.inv_freq_global
                     };
 
+                    let half = hd / 2;
+                    let use_cached_rope = half <= 256;
+                    let mut rope_cos = [0.0f32; 256];
+                    let mut rope_sin = [0.0f32; 256];
                     for i in 0..4 {
                         let pos = base_pos + i;
+                        if use_cached_rope {
+                            let pf = pos as f32;
+                            for j in 0..half {
+                                let (s, c) = (pf * freqs[j]).sin_cos();
+                                rope_sin[j] = s;
+                                rope_cos[j] = c;
+                            }
+                        }
                         for qh in 0..n_qh {
                             let s = &mut q4[i][qh * hd..(qh + 1) * hd];
                             rms_norm_gemma(s, qn, eps, &mut sc.tmp_hd);
                             s.copy_from_slice(&sc.tmp_hd);
-                            apply_rope(s, hd, pos, freqs);
+                            if use_cached_rope {
+                                apply_rope_cached(s, hd, &rope_cos[..half], &rope_sin[..half]);
+                            } else {
+                                apply_rope(s, hd, pos, freqs);
+                            }
                         }
                         for kh in 0..n_kh {
                             let s = &mut k4[i][kh * hd..(kh + 1) * hd];
                             rms_norm_gemma(s, kn, eps, &mut sc.tmp_hd);
                             s.copy_from_slice(&sc.tmp_hd);
-                            apply_rope(s, hd, pos, freqs);
+                            if use_cached_rope {
+                                apply_rope_cached(s, hd, &rope_cos[..half], &rope_sin[..half]);
+                            } else {
+                                apply_rope(s, hd, pos, freqs);
+                            }
                         }
-                        self.k_cache[l].extend_from_slice(&k4[i]);
-                        self.v_cache[l].extend_from_slice(&v4[i]);
+                        push_kv(
+                            &mut self.k_cache[l],
+                            &mut self.v_cache[l],
+                            &k4[i],
+                            &v4[i],
+                            self.cfg.is_sliding[l],
+                            self.cfg.sliding_window,
+                            kv_dim,
+                        );
 
                         let total_t = self.k_cache[l].len() / kv_dim;
                         let start_t = if self.cfg.is_sliding[l] && total_t > self.cfg.sliding_window {
@@ -2395,24 +2454,51 @@ impl Gemma3Engine {
                     &self.inv_freq_global
                 };
 
+                let half = hd / 2;
+                let use_cached_rope = half <= 256;
+                let mut rope_cos = [0.0f32; 256];
+                let mut rope_sin = [0.0f32; 256];
                 for i in 0..t_len {
                     let pos = base_pos + i;
+                    if use_cached_rope {
+                        let pf = pos as f32;
+                        for j in 0..half {
+                            let (s, c) = (pf * freqs[j]).sin_cos();
+                            rope_sin[j] = s;
+                            rope_cos[j] = c;
+                        }
+                    }
                     let qi = &mut q[i * q_dim..(i + 1) * q_dim];
                     for qh in 0..n_qh {
                         let s = &mut qi[qh * hd..(qh + 1) * hd];
                         rms_norm_gemma(s, qn, eps, &mut sc.tmp_hd);
                         s.copy_from_slice(&sc.tmp_hd);
-                        apply_rope(s, hd, pos, freqs);
+                        if use_cached_rope {
+                            apply_rope_cached(s, hd, &rope_cos[..half], &rope_sin[..half]);
+                        } else {
+                            apply_rope(s, hd, pos, freqs);
+                        }
                     }
                     let ki = &mut k[i * kv_dim..(i + 1) * kv_dim];
                     for kh in 0..n_kh {
                         let s = &mut ki[kh * hd..(kh + 1) * hd];
                         rms_norm_gemma(s, kn, eps, &mut sc.tmp_hd);
                         s.copy_from_slice(&sc.tmp_hd);
-                        apply_rope(s, hd, pos, freqs);
+                        if use_cached_rope {
+                            apply_rope_cached(s, hd, &rope_cos[..half], &rope_sin[..half]);
+                        } else {
+                            apply_rope(s, hd, pos, freqs);
+                        }
                     }
-                    self.k_cache[l].extend_from_slice(ki);
-                    self.v_cache[l].extend_from_slice(&v[i * kv_dim..(i + 1) * kv_dim]);
+                    push_kv(
+                        &mut self.k_cache[l],
+                        &mut self.v_cache[l],
+                        ki,
+                        &v[i * kv_dim..(i + 1) * kv_dim],
+                        self.cfg.is_sliding[l],
+                        self.cfg.sliding_window,
+                        kv_dim,
+                    );
 
                     let total_t = self.k_cache[l].len() / kv_dim;
                     let start_t = if self.cfg.is_sliding[l] && total_t > self.cfg.sliding_window {
