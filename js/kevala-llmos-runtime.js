@@ -101,13 +101,25 @@ export function sharedMemory(modelBytes, headroomBytes = 32 << 20) {
 }
 
 /**
+ * Recommends total MT thread count (main thread + workers).
+ * Defaults Android/mobile clients to 2T (1 worker) because big.LITTLE ARM CPUs
+ * peak at 2T and regress at 4T+ due to efficiency-core barrier stalls.
+ */
+export function recommendedThreads() {
+  const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  return isMobile ? Math.min(2, Math.max(1, cores)) : Math.max(1, Math.min(cores, 8));
+}
+
+/**
  * Instantiates kevala WASM with multi-threading enabled by default.
  * Uses `thread.js` persistent workers when crossOriginIsolated === true.
  */
 export async function createKevalaMT({
   baseUrl = 'kevala_q4',
   modelBytes = 160 * 1024 * 1024,
-  threads = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 8)),
+  threads = recommendedThreads(),
   threadUrl = 'thread.js',
   stackBytes = 1 << 18,
   allocBase = 1 << 20,
