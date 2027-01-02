@@ -1319,8 +1319,8 @@ fn online_softmax_gqa_q8_slices(
 /// (`4x` fewer DRAM reads and `4x` fewer `i8 -> f32` conversions vs single-token calls).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn online_softmax_gqa4_q8_4rows(
-    q4: &[f32],
+fn online_softmax_gqa4_q8_2rows(
+    q2: &[f32],
     k_q: &[i8],
     k_s: &[f32],
     v_q: &[i8],
@@ -1329,119 +1329,179 @@ fn online_softmax_gqa4_q8_4rows(
     i0: usize,
     hd: usize,
     attn_scale: f32,
-    ao4: &mut [f32],
+    ao2: &mut [f32],
 ) {
     const TILE: usize = 64;
     let q_dim = 4 * hd;
-    let total_max = kv_before + i0 + 4;
-    let row_ends = [
-        kv_before + i0 + 1,
-        kv_before + i0 + 2,
-        kv_before + i0 + 3,
-        kv_before + i0 + 4,
-    ];
-    ao4.fill(0.0);
+    let total_max = kv_before + i0 + 2;
+    let row0_end = kv_before + i0 + 1;
+    ao2.fill(0.0);
 
-    let mut ts = [[[0.0f32; TILE]; 4]; 4];
-    let mut max_s = [[f32::NEG_INFINITY; 4]; 4];
-    let mut sum_e = [[0.0f32; 4]; 4];
+    let mut ts = [[[0.0f32; TILE]; 4]; 2];
+    let mut max_s = [[f32::NEG_INFINITY; 4]; 2];
+    let mut sum_e = [[0.0f32; 4]; 2];
 
     let mut base = 0usize;
     while base < total_max {
         let end = (base + TILE).min(total_max);
         let n = end - base;
-        let mut tile_max = [[f32::NEG_INFINITY; 4]; 4];
+        let mut tile_max = [[f32::NEG_INFINITY; 4]; 2];
 
         for j in 0..n {
             let ti = base + j;
             let kv_off = ti * hd;
             let ks = &k_q[kv_off..kv_off + hd];
             let k_sc = k_s[ti] * attn_scale;
+            let do_r0 = ti < row0_end;
 
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             unsafe {
                 use core::arch::wasm32::*;
-                let mut acc = [f32x4_splat(0.0); 16];
+                let mut acc00 = f32x4_splat(0.0);
+                let mut acc01 = f32x4_splat(0.0);
+                let mut acc02 = f32x4_splat(0.0);
+                let mut acc03 = f32x4_splat(0.0);
+                let mut acc10 = f32x4_splat(0.0);
+                let mut acc11 = f32x4_splat(0.0);
+                let mut acc12 = f32x4_splat(0.0);
+                let mut acc13 = f32x4_splat(0.0);
+                let q0p = q2.as_ptr();
+                let q1p = q0p.add(q_dim);
                 let mut c = 0usize;
                 while c + 16 <= hd {
                     let k16 = v128_load(ks.as_ptr().add(c) as *const v128);
                     let k_lo = i16x8_extend_low_i8x16(k16);
                     let k_hi = i16x8_extend_high_i8x16(k16);
-                    let vk = [
-                        f32x4_convert_i32x4(i32x4_extend_low_i16x8(k_lo)),
-                        f32x4_convert_i32x4(i32x4_extend_high_i16x8(k_lo)),
-                        f32x4_convert_i32x4(i32x4_extend_low_i16x8(k_hi)),
-                        f32x4_convert_i32x4(i32x4_extend_high_i16x8(k_hi)),
-                    ];
-                    let qp = q4.as_ptr().add(c);
-                    for r in 0..4usize {
-                        if ti < row_ends[r] {
-                            let rp = qp.add(r * q_dim);
-                            for g in 0..4usize {
-                                let hp = rp.add(g * hd);
-                                let idx = r * 4 + g;
-                                let mut a = acc[idx];
-                                for s in 0..4usize {
-                                    let vq = v128_load(hp.add(s * 4) as *const v128);
-                                    #[cfg(target_feature = "relaxed-simd")]
-                                    { a = f32x4_relaxed_madd(vq, vk[s], a); }
-                                    #[cfg(not(target_feature = "relaxed-simd"))]
-                                    { a = f32x4_add(a, f32x4_mul(vq, vk[s])); }
-                                }
-                                acc[idx] = a;
-                            }
-                        }
+                    let vk0 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(k_lo));
+                    let vk1 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(k_lo));
+                    let vk2 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(k_hi));
+                    let vk3 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(k_hi));
+
+                    macro_rules! madd_vec {
+                        ($acc:expr, $ptr:expr, $vk:expr) => {{
+                            let vq = v128_load($ptr as *const v128);
+                            #[cfg(target_feature = "relaxed-simd")]
+                            { $acc = f32x4_relaxed_madd(vq, $vk, $acc); }
+                            #[cfg(not(target_feature = "relaxed-simd"))]
+                            { $acc = f32x4_add($acc, f32x4_mul(vq, $vk)); }
+                        }};
                     }
+
+                    if do_r0 {
+                        let p0 = q0p.add(c);
+                        let p1 = p0.add(hd);
+                        let p2 = p1.add(hd);
+                        let p3 = p2.add(hd);
+                        madd_vec!(acc00, p0, vk0);
+                        madd_vec!(acc00, p0.add(4), vk1);
+                        madd_vec!(acc00, p0.add(8), vk2);
+                        madd_vec!(acc00, p0.add(12), vk3);
+                        madd_vec!(acc01, p1, vk0);
+                        madd_vec!(acc01, p1.add(4), vk1);
+                        madd_vec!(acc01, p1.add(8), vk2);
+                        madd_vec!(acc01, p1.add(12), vk3);
+                        madd_vec!(acc02, p2, vk0);
+                        madd_vec!(acc02, p2.add(4), vk1);
+                        madd_vec!(acc02, p2.add(8), vk2);
+                        madd_vec!(acc02, p2.add(12), vk3);
+                        madd_vec!(acc03, p3, vk0);
+                        madd_vec!(acc03, p3.add(4), vk1);
+                        madd_vec!(acc03, p3.add(8), vk2);
+                        madd_vec!(acc03, p3.add(12), vk3);
+                    }
+                    let p0 = q1p.add(c);
+                    let p1 = p0.add(hd);
+                    let p2 = p1.add(hd);
+                    let p3 = p2.add(hd);
+                    madd_vec!(acc10, p0, vk0);
+                    madd_vec!(acc10, p0.add(4), vk1);
+                    madd_vec!(acc10, p0.add(8), vk2);
+                    madd_vec!(acc10, p0.add(12), vk3);
+                    madd_vec!(acc11, p1, vk0);
+                    madd_vec!(acc11, p1.add(4), vk1);
+                    madd_vec!(acc11, p1.add(8), vk2);
+                    madd_vec!(acc11, p1.add(12), vk3);
+                    madd_vec!(acc12, p2, vk0);
+                    madd_vec!(acc12, p2.add(4), vk1);
+                    madd_vec!(acc12, p2.add(8), vk2);
+                    madd_vec!(acc12, p2.add(12), vk3);
+                    madd_vec!(acc13, p3, vk0);
+                    madd_vec!(acc13, p3.add(4), vk1);
+                    madd_vec!(acc13, p3.add(8), vk2);
+                    madd_vec!(acc13, p3.add(12), vk3);
                     c += 16;
                 }
                 let hsum = |v: v128| -> f32 {
                     let s1 = f32x4_add(v, i32x4_shuffle::<2, 3, 0, 1>(v, v));
                     f32x4_extract_lane::<0>(f32x4_add(s1, i32x4_shuffle::<1, 0, 3, 2>(s1, s1)))
                 };
-                for r in 0..4usize {
-                    if ti < row_ends[r] {
+                if do_r0 {
+                    let mut sums = [hsum(acc00), hsum(acc01), hsum(acc02), hsum(acc03)];
+                    let mut tc = c;
+                    while tc < hd {
+                        let kv = ks[tc] as f32;
                         for g in 0..4usize {
-                            let mut sum = hsum(acc[r * 4 + g]);
-                            let mut tc = c;
-                            while tc < hd {
-                                sum += q4[r * q_dim + g * hd + tc] * (ks[tc] as f32);
-                                tc += 1;
-                            }
-                            let val = sum * k_sc;
-                            ts[r][g][j] = val;
-                            if val > tile_max[r][g] {
-                                tile_max[r][g] = val;
-                            }
+                            sums[g] += q2[g * hd + tc] * kv;
                         }
-                    } else {
-                        for g in 0..4usize {
-                            ts[r][g][j] = f32::NEG_INFINITY;
+                        tc += 1;
+                    }
+                    for g in 0..4usize {
+                        let val = sums[g] * k_sc;
+                        ts[0][g][j] = val;
+                        if val > tile_max[0][g] {
+                            tile_max[0][g] = val;
                         }
+                    }
+                } else {
+                    for g in 0..4usize {
+                        ts[0][g][j] = f32::NEG_INFINITY;
+                    }
+                }
+                let mut sums = [hsum(acc10), hsum(acc11), hsum(acc12), hsum(acc13)];
+                let mut tc = c;
+                while tc < hd {
+                    let kv = ks[tc] as f32;
+                    for g in 0..4usize {
+                        sums[g] += q2[q_dim + g * hd + tc] * kv;
+                    }
+                    tc += 1;
+                }
+                for g in 0..4usize {
+                    let val = sums[g] * k_sc;
+                    ts[1][g][j] = val;
+                    if val > tile_max[1][g] {
+                        tile_max[1][g] = val;
                     }
                 }
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             {
-                for r in 0..4usize {
-                    if ti < row_ends[r] {
-                        for g in 0..4usize {
-                            let qh = &q4[r * q_dim + g * hd..r * q_dim + (g + 1) * hd];
-                            let val = dot_f32_i8_scaled(qh, ks, k_sc);
-                            ts[r][g][j] = val;
-                            if val > tile_max[r][g] {
-                                tile_max[r][g] = val;
-                            }
+                if do_r0 {
+                    for g in 0..4usize {
+                        let qh = &q2[g * hd..(g + 1) * hd];
+                        let val = dot_f32_i8_scaled(qh, ks, k_sc);
+                        ts[0][g][j] = val;
+                        if val > tile_max[0][g] {
+                            tile_max[0][g] = val;
                         }
-                    } else {
-                        for g in 0..4usize {
-                            ts[r][g][j] = f32::NEG_INFINITY;
-                        }
+                    }
+                } else {
+                    for g in 0..4usize {
+                        ts[0][g][j] = f32::NEG_INFINITY;
+                    }
+                }
+                for g in 0..4usize {
+                    let qh = &q2[q_dim + g * hd..q_dim + (g + 1) * hd];
+                    let val = dot_f32_i8_scaled(qh, ks, k_sc);
+                    ts[1][g][j] = val;
+                    if val > tile_max[1][g] {
+                        tile_max[1][g] = val;
                     }
                 }
             }
         }
 
-        for r in 0..4usize {
+        for r in 0..2usize {
             for g in 0..4usize {
                 if tile_max[r][g] > max_s[r][g] {
                     let c = if max_s[r][g] == f32::NEG_INFINITY {
@@ -1453,7 +1513,7 @@ fn online_softmax_gqa4_q8_4rows(
                     if c != 0.0 {
                         sum_e[r][g] *= c;
                         let off = r * q_dim + g * hd;
-                        scale_f32_slice(&mut ao4[off..off + hd], c);
+                        scale_f32_slice(&mut ao2[off..off + hd], c);
                     }
                 }
             }
@@ -1461,29 +1521,43 @@ fn online_softmax_gqa4_q8_4rows(
 
         for j in 0..n {
             let ti = base + j;
-            let mut ws = [[0.0f32; 4]; 4];
+            let do_r0 = ti < row0_end;
+            let mut w0 = [0.0f32; 4];
             let mut any = false;
-            for r in 0..4usize {
-                if ti < row_ends[r] {
-                    let (w0, w1, w2, w3) = fast_exp_gqa4(
-                        ts[r][0][j] - max_s[r][0],
-                        ts[r][1][j] - max_s[r][1],
-                        ts[r][2][j] - max_s[r][2],
-                        ts[r][3][j] - max_s[r][3],
-                    );
-                    ws[r] = [w0, w1, w2, w3];
-                    sum_e[r][0] += w0;
-                    sum_e[r][1] += w1;
-                    sum_e[r][2] += w2;
-                    sum_e[r][3] += w3;
-                    if w0 != 0.0 || w1 != 0.0 || w2 != 0.0 || w3 != 0.0 {
-                        any = true;
-                    }
+            if do_r0 {
+                let (a, b, c, d) = fast_exp_gqa4(
+                    ts[0][0][j] - max_s[0][0],
+                    ts[0][1][j] - max_s[0][1],
+                    ts[0][2][j] - max_s[0][2],
+                    ts[0][3][j] - max_s[0][3],
+                );
+                w0 = [a, b, c, d];
+                sum_e[0][0] += a;
+                sum_e[0][1] += b;
+                sum_e[0][2] += c;
+                sum_e[0][3] += d;
+                if a != 0.0 || b != 0.0 || c != 0.0 || d != 0.0 {
+                    any = true;
                 }
+            }
+            let (e0, e1, e2, e3) = fast_exp_gqa4(
+                ts[1][0][j] - max_s[1][0],
+                ts[1][1][j] - max_s[1][1],
+                ts[1][2][j] - max_s[1][2],
+                ts[1][3][j] - max_s[1][3],
+            );
+            let w1 = [e0, e1, e2, e3];
+            sum_e[1][0] += e0;
+            sum_e[1][1] += e1;
+            sum_e[1][2] += e2;
+            sum_e[1][3] += e3;
+            if e0 != 0.0 || e1 != 0.0 || e2 != 0.0 || e3 != 0.0 {
+                any = true;
             }
             if !any {
                 continue;
             }
+
             let kv_off = ti * hd;
             let vs = &v_q[kv_off..kv_off + hd];
             let v_sc = v_s[ti];
@@ -1491,72 +1565,93 @@ fn online_softmax_gqa4_q8_4rows(
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             unsafe {
                 use core::arch::wasm32::*;
-                let mut vws = [[f32x4_splat(0.0); 4]; 4];
-                for r in 0..4usize {
-                    for g in 0..4usize {
-                        vws[r][g] = f32x4_splat(ws[r][g] * v_sc);
-                    }
-                }
+                let vw0 = [
+                    f32x4_splat(w0[0] * v_sc),
+                    f32x4_splat(w0[1] * v_sc),
+                    f32x4_splat(w0[2] * v_sc),
+                    f32x4_splat(w0[3] * v_sc),
+                ];
+                let vw1 = [
+                    f32x4_splat(w1[0] * v_sc),
+                    f32x4_splat(w1[1] * v_sc),
+                    f32x4_splat(w1[2] * v_sc),
+                    f32x4_splat(w1[3] * v_sc),
+                ];
+                let a0p = ao2.as_mut_ptr();
+                let a1p = a0p.add(q_dim);
                 let mut c = 0usize;
                 while c + 16 <= hd {
                     let v16 = v128_load(vs.as_ptr().add(c) as *const v128);
                     let v_lo = i16x8_extend_low_i8x16(v16);
                     let v_hi = i16x8_extend_high_i8x16(v16);
-                    let vv = [
-                        f32x4_convert_i32x4(i32x4_extend_low_i16x8(v_lo)),
-                        f32x4_convert_i32x4(i32x4_extend_high_i16x8(v_lo)),
-                        f32x4_convert_i32x4(i32x4_extend_low_i16x8(v_hi)),
-                        f32x4_convert_i32x4(i32x4_extend_high_i16x8(v_hi)),
-                    ];
-                    let ap = ao4.as_mut_ptr().add(c);
-                    for r in 0..4usize {
-                        if ti < row_ends[r] {
-                            let rp = ap.add(r * q_dim);
-                            for g in 0..4usize {
-                                if ws[r][g] != 0.0 {
-                                    let hp = rp.add(g * hd);
-                                    let vw = vws[r][g];
-                                    for s in 0..4usize {
-                                        let off = s * 4;
-                                        let vd = v128_load(hp.add(off) as *const v128);
-                                        #[cfg(target_feature = "relaxed-simd")]
-                                        let res = f32x4_relaxed_madd(vw, vv[s], vd);
-                                        #[cfg(not(target_feature = "relaxed-simd"))]
-                                        let res = f32x4_add(vd, f32x4_mul(vw, vv[s]));
-                                        v128_store(hp.add(off) as *mut v128, res);
-                                    }
-                                }
+                    let vv0 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(v_lo));
+                    let vv1 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(v_lo));
+                    let vv2 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(v_hi));
+                    let vv3 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(v_hi));
+
+                    macro_rules! axpy16 {
+                        ($hp:expr, $vw:expr) => {{
+                            let p = $hp;
+                            let d0 = v128_load(p as *const v128);
+                            let d1 = v128_load(p.add(4) as *const v128);
+                            let d2 = v128_load(p.add(8) as *const v128);
+                            let d3 = v128_load(p.add(12) as *const v128);
+                            #[cfg(target_feature = "relaxed-simd")]
+                            {
+                                v128_store(p as *mut v128, f32x4_relaxed_madd($vw, vv0, d0));
+                                v128_store(p.add(4) as *mut v128, f32x4_relaxed_madd($vw, vv1, d1));
+                                v128_store(p.add(8) as *mut v128, f32x4_relaxed_madd($vw, vv2, d2));
+                                v128_store(p.add(12) as *mut v128, f32x4_relaxed_madd($vw, vv3, d3));
                             }
-                        }
+                            #[cfg(not(target_feature = "relaxed-simd"))]
+                            {
+                                v128_store(p as *mut v128, f32x4_add(d0, f32x4_mul($vw, vv0)));
+                                v128_store(p.add(4) as *mut v128, f32x4_add(d1, f32x4_mul($vw, vv1)));
+                                v128_store(p.add(8) as *mut v128, f32x4_add(d2, f32x4_mul($vw, vv2)));
+                                v128_store(p.add(12) as *mut v128, f32x4_add(d3, f32x4_mul($vw, vv3)));
+                            }
+                        }};
                     }
+
+                    if do_r0 {
+                        let p = a0p.add(c);
+                        if w0[0] != 0.0 { axpy16!(p, vw0[0]); }
+                        if w0[1] != 0.0 { axpy16!(p.add(hd), vw0[1]); }
+                        if w0[2] != 0.0 { axpy16!(p.add(2 * hd), vw0[2]); }
+                        if w0[3] != 0.0 { axpy16!(p.add(3 * hd), vw0[3]); }
+                    }
+                    let p = a1p.add(c);
+                    if w1[0] != 0.0 { axpy16!(p, vw1[0]); }
+                    if w1[1] != 0.0 { axpy16!(p.add(hd), vw1[1]); }
+                    if w1[2] != 0.0 { axpy16!(p.add(2 * hd), vw1[2]); }
+                    if w1[3] != 0.0 { axpy16!(p.add(3 * hd), vw1[3]); }
                     c += 16;
                 }
                 while c < hd {
-                    let vv = vs[c] as f32;
-                    for r in 0..4usize {
-                        if ti < row_ends[r] {
-                            for g in 0..4usize {
-                                let w = ws[r][g];
-                                if w != 0.0 {
-                                    ao4[r * q_dim + g * hd + c] += w * v_sc * vv;
-                                }
-                            }
+                    let vv = vs[c] as f32 * v_sc;
+                    if do_r0 {
+                        for g in 0..4usize {
+                            if w0[g] != 0.0 { ao2[g * hd + c] += w0[g] * vv; }
                         }
+                    }
+                    for g in 0..4usize {
+                        if w1[g] != 0.0 { ao2[q_dim + g * hd + c] += w1[g] * vv; }
                     }
                     c += 1;
                 }
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             {
-                for r in 0..4usize {
-                    if ti < row_ends[r] {
-                        for g in 0..4usize {
-                            let w = ws[r][g];
-                            if w != 0.0 {
-                                let off = r * q_dim + g * hd;
-                                axpy_i8_scaled(&mut ao4[off..off + hd], w, vs, v_sc);
-                            }
+                if do_r0 {
+                    for g in 0..4usize {
+                        if w0[g] != 0.0 {
+                            axpy_i8_scaled(&mut ao2[g * hd..(g + 1) * hd], w0[g], vs, v_sc);
                         }
+                    }
+                }
+                for g in 0..4usize {
+                    if w1[g] != 0.0 {
+                        axpy_i8_scaled(&mut ao2[q_dim + g * hd..q_dim + (g + 1) * hd], w1[g], vs, v_sc);
                     }
                 }
             }
@@ -1564,11 +1659,11 @@ fn online_softmax_gqa4_q8_4rows(
         base = end;
     }
 
-    for r in 0..4usize {
+    for r in 0..2usize {
         for g in 0..4usize {
             if sum_e[r][g] > 0.0 {
                 let off = r * q_dim + g * hd;
-                scale_f32_slice(&mut ao4[off..off + hd], 1.0 / sum_e[r][g]);
+                scale_f32_slice(&mut ao2[off..off + hd], 1.0 / sum_e[r][g]);
             }
         }
     }
@@ -4412,23 +4507,21 @@ pub fn mt_exec_prefill_attn() {
             let v_q = core::slice::from_raw_parts(t.w_scales.load(Ordering::Relaxed) as *const i8, max_t * kv_dim);
             let k_s = core::slice::from_raw_parts(t.multi_w_data[0].load(Ordering::Relaxed) as *const f32, max_t * n_kh);
             let v_s = core::slice::from_raw_parts(t.multi_w_data[1].load(Ordering::Relaxed) as *const f32, max_t * n_kh);
-            if window == 0 && gqa == 4 && n_kh == 1 && t_len >= 4 {
+            if window == 0 && gqa == 4 && n_kh == 1 && t_len >= 2 {
                 loop {
-                    let i0 = t.next_row.fetch_add(4, Ordering::Relaxed);
+                    let i0 = t.next_row.fetch_add(2, Ordering::Relaxed);
                     if i0 >= t_len {
                         break;
                     }
-                    if i0 + 4 <= t_len {
-                        let q4 = &q[i0 * q_dim..(i0 + 4) * q_dim];
-                        let ao4 = core::slice::from_raw_parts_mut(out_ptr.add(i0 * q_dim), 4 * q_dim);
-                        online_softmax_gqa4_q8_4rows(q4, k_q, k_s, v_q, v_s, kv_before, i0, hd, attn_scale, ao4);
+                    if i0 + 2 <= t_len {
+                        let q2 = &q[i0 * q_dim..(i0 + 2) * q_dim];
+                        let ao2 = core::slice::from_raw_parts_mut(out_ptr.add(i0 * q_dim), 2 * q_dim);
+                        online_softmax_gqa4_q8_2rows(q2, k_q, k_s, v_q, v_s, kv_before, i0, hd, attn_scale, ao2);
                     } else {
-                        for i in i0..t_len {
-                            let row_total_t = kv_before + i + 1;
-                            let qi = &q[i * q_dim..(i + 1) * q_dim];
-                            let aoi = core::slice::from_raw_parts_mut(out_ptr.add(i * q_dim), q_dim);
-                            online_softmax_gqa_q8_slices(qi, k_q, k_s, v_q, v_s, 0, row_total_t, kv_dim, 1, 0, 4, hd, attn_scale, aoi);
-                        }
+                        let row_total_t = kv_before + i0 + 1;
+                        let qi = &q[i0 * q_dim..(i0 + 1) * q_dim];
+                        let aoi = core::slice::from_raw_parts_mut(out_ptr.add(i0 * q_dim), q_dim);
+                        online_softmax_gqa_q8_slices(qi, k_q, k_s, v_q, v_s, 0, row_total_t, kv_dim, 1, 0, 4, hd, attn_scale, aoi);
                     }
                 }
             } else {
