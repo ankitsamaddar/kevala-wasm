@@ -179,7 +179,7 @@ pub fn worker_loop() {
         let mut seen = TASK.epoch.load(Ordering::Acquire);
         let mut panel: Vec<f32> = Vec::new();
         let mut spins = 0u32;
-        const WORKER_SPIN_ITERS: u32 = 8192;
+        const WORKER_SPIN_ITERS: u32 = 1024;
         TASK.workers_parked.fetch_add(1, Ordering::Release);
         loop {
             if TASK.shutdown.load(Ordering::Acquire) != 0 {
