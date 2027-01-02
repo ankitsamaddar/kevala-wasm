@@ -260,6 +260,70 @@ unsafe fn dot4(a: *const f32, w: *const f32, k: usize) -> f32 {
 /// out[t][n] = sum_k x[t][k] * w[n][k] (+ bias[n]) for t rows. `k % 4 == 0`, and q8 blocks are
 /// multiples of 16. `panel` is scratch, grown as needed.
 pub fn linear(x: &[f32], t: usize, m: Mat, bias: Option<&[f32]>, out: &mut [f32], panel: &mut Vec<f32>) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let Mat::Q8 { n, k, block, q, scales } = m {
+        if n >= 64 && t >= 1 && k % 32 == 0 && block % 32 == 0 {
+            let bpr = k / 32;
+            let mut xq = vec![0i8; t * k];
+            let mut xs = vec![0.0f32; t * bpr];
+            let mut xb = vec![0.0f32; bpr];
+            for r in 0..t {
+                crate::gemma3::q_simd::quantize_x_q8_into(
+                    &x[r * k..(r + 1) * k],
+                    &mut xq[r * k..(r + 1) * k],
+                    &mut xs[r * bpr..(r + 1) * bpr],
+                    &mut xb,
+                );
+            }
+            #[cfg(target_feature = "atomics")]
+            let nw = crate::mt::active_workers();
+            #[cfg(not(target_feature = "atomics"))]
+            let nw = 0u32;
+            let mut t0 = 0usize;
+            while t0 < t {
+                let tl = (t - t0).min(32);
+                let xq_s = &xq[t0 * k..(t0 + tl) * k];
+                let xs_s = &xs[t0 * bpr..(t0 + tl) * bpr];
+                let out_s = &mut out[t0 * n..(t0 + tl) * n];
+                #[cfg(target_feature = "atomics")]
+                if nw > 0 {
+                    use core::sync::atomic::Ordering;
+                    let tk = &crate::mt::TASK;
+                    tk.kind.store(crate::mt::JOB_KERNELS_Q8_PREQ, Ordering::Relaxed);
+                    tk.rows.store(n, Ordering::Relaxed);
+                    tk.cols.store(k, Ordering::Relaxed);
+                    tk.block.store(block, Ordering::Relaxed);
+                    tk.t_len.store(tl, Ordering::Relaxed);
+                    tk.w_data.store(q.as_ptr() as usize, Ordering::Relaxed);
+                    tk.w_scales.store(scales.as_ptr() as usize, Ordering::Relaxed);
+                    tk.xq.store(xq_s.as_ptr() as usize, Ordering::Relaxed);
+                    tk.xs.store(xs_s.as_ptr() as usize, Ordering::Relaxed);
+                    tk.out.store(out_s.as_mut_ptr() as usize, Ordering::Relaxed);
+                    crate::mt::dispatch_kernels_q8_preq_and_wait(nw);
+                } else if tl == 1 {
+                    crate::gemma3::q_simd::matvec_q8_preq_rows(q, scales, 0, n, k, block, xq_s, xs_s, out_s);
+                } else {
+                    crate::gemma3::q_simd::matmul_q8_batch_rows(q, scales, 0, n, k, block, tl, xq_s, xs_s, k, out_s, n);
+                }
+                #[cfg(not(target_feature = "atomics"))]
+                if tl == 1 {
+                    crate::gemma3::q_simd::matvec_q8_preq_rows(q, scales, 0, n, k, block, xq_s, xs_s, out_s);
+                } else {
+                    crate::gemma3::q_simd::matmul_q8_batch_rows(q, scales, 0, n, k, block, tl, xq_s, xs_s, k, out_s, n);
+                }
+                t0 += tl;
+            }
+            if let Some(b) = bias {
+                for r in 0..t {
+                    let row = &mut out[r * n..(r + 1) * n];
+                    for j in 0..n {
+                        row[j] += b[j];
+                    }
+                }
+            }
+            return;
+        }
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
     if let Mat::Q8 { n, k, block, q, scales } = m {
         let nw = crate::mt::active_workers();
@@ -1067,6 +1131,34 @@ pub fn mt_exec_q8(tid: usize, n_total: usize, panel: &mut Vec<f32>) {
                     n0 += NR;
                 }
                 t0 = t1;
+            }
+        }
+    }
+}
+
+/// Executes pre-quantized `i8 x i8` `Mat::Q8` `kernels::linear` via dynamic work-stealing rows.
+#[allow(unused_variables)]
+pub fn mt_exec_q8_preq(tid: usize, n_total: usize) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "atomics"))]
+    unsafe {
+        use core::sync::atomic::Ordering;
+        let tk = &crate::mt::TASK;
+        let n = tk.rows.load(Ordering::Relaxed);
+        let k = tk.cols.load(Ordering::Relaxed);
+        let block = tk.block.load(Ordering::Relaxed);
+        let tl = tk.t_len.load(Ordering::Relaxed);
+        let bpr = k / 32;
+        let q = core::slice::from_raw_parts(tk.w_data.load(Ordering::Relaxed) as *const i8, n * k);
+        let scales = core::slice::from_raw_parts(tk.w_scales.load(Ordering::Relaxed) as *const f32, n * (k / block));
+        let xq = core::slice::from_raw_parts(tk.xq.load(Ordering::Relaxed) as *const i8, tl * k);
+        let xs = core::slice::from_raw_parts(tk.xs.load(Ordering::Relaxed) as *const f32, tl * bpr);
+        let out = core::slice::from_raw_parts_mut(tk.out.load(Ordering::Relaxed) as *mut f32, tl * n);
+        let chunk = crate::mt::pick_chunk_rows(n, n_total);
+        while let Some((r0, r1)) = crate::mt::next_chunk(n, chunk) {
+            if tl == 1 {
+                crate::gemma3::q_simd::matvec_q8_preq_rows(q, scales, r0, r1, k, block, xq, xs, out);
+            } else {
+                crate::gemma3::q_simd::matmul_q8_batch_rows(q, scales, r0, r1, k, block, tl, xq, xs, k, out, n);
             }
         }
     }

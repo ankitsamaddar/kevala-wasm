@@ -40,6 +40,39 @@ jobs:
             cargo build --release --target wasm32-unknown-unknown -p kevala-wasm
           cp target/wasm32-unknown-unknown/release/kevala_wasm.wasm dist/kevala_wasm_rs.wasm
 
+      - name: Install Rust nightly & rust-src (for MT builds)
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup target add wasm32-unknown-unknown --toolchain nightly
+
+      - name: Build shared-memory simd128 MT (.wasm)
+        env:
+          RUSTFLAGS: >-
+            -Zunstable-target-features -C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals
+            -C link-arg=--shared-memory
+            -C link-arg=--import-memory
+            -C link-arg=--max-memory=2147483648
+            -C link-arg=--export=__stack_pointer
+        run: |
+          cargo +nightly build --release --target wasm32-unknown-unknown \
+            -Z build-std=panic_abort,std \
+            -p kevala-wasm
+          cp target/wasm32-unknown-unknown/release/kevala_wasm.wasm dist/kevala_wasm_mt_s128.wasm
+
+      - name: Build shared-memory relaxed-simd MT (.wasm)
+        env:
+          RUSTFLAGS: >-
+            -Zunstable-target-features -C target-feature=+simd128,+relaxed-simd,+atomics,+bulk-memory,+mutable-globals
+            -C link-arg=--shared-memory
+            -C link-arg=--import-memory
+            -C link-arg=--max-memory=2147483648
+            -C link-arg=--export=__stack_pointer
+        run: |
+          cargo +nightly build --release --target wasm32-unknown-unknown \
+            -Z build-std=panic_abort,std \
+            -p kevala-wasm
+          cp target/wasm32-unknown-unknown/release/kevala_wasm.wasm dist/kevala_wasm_mt_rs.wasm
+
       - name: Copy JS runtime
         run: |
           cp js/kevala-llmos-runtime.js js/sw.js js/thread.js dist/
@@ -65,6 +98,9 @@ jobs:
               console.log("OK:", f, b.length, "bytes");
             }
           '
+
+      - name: Node MT smoke test (worker_threads)
+        run: node scripts/smoke-mt.cjs dist
 
       - name: Generate CHANGELOG.md entry with commit details
         run: |
@@ -153,6 +189,8 @@ jobs:
           SAFE_VER="${GITHUB_REF_NAME//\//-}"
           gzip -9 -k dist/kevala_wasm_s128.wasm
           gzip -9 -k dist/kevala_wasm_rs.wasm
+          gzip -9 -k dist/kevala_wasm_mt_s128.wasm
+          gzip -9 -k dist/kevala_wasm_mt_rs.wasm
           (cd dist && zip -9 -r "../kevala-wasm-${SAFE_VER}.zip" *.wasm *.js CHANGELOG.md)
           tar -czf "kevala-wasm-${SAFE_VER}.tar.gz" -C dist $(cd dist && ls *.wasm *.js CHANGELOG.md)
           mv "kevala-wasm-${SAFE_VER}.zip" "kevala-wasm-${SAFE_VER}.tar.gz" dist/

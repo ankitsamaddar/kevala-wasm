@@ -117,12 +117,11 @@ export function recommendedThreads() {
  * Uses `thread.js` persistent workers when crossOriginIsolated === true.
  */
 export async function createKevalaMT({
-  baseUrl = 'kevala_q4',
+  baseUrl = 'kevala_wasm',
   modelBytes = 160 * 1024 * 1024,
   threads = recommendedThreads(),
   threadUrl = 'thread.js',
-  stackBytes = 1 << 18,
-  allocBase = 1 << 20,
+  stackBytes = 256 * 1024,
 } = {}) {
   const canMT = !!(threads > 1 && self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined');
   if (canMT) {
@@ -130,27 +129,42 @@ export async function createKevalaMT({
       const mem = sharedMemory(modelBytes);
       const { module, simd } = await compileBest(`${baseUrl}_mt`);
       const { exports } = await WebAssembly.instantiate(module, { env: { memory: mem } });
-      exports.init_alloc(allocBase);
+      if (!exports.kevala_mt_set_workers || !exports.worker_loop || !exports.kevala_alloc) {
+        throw new Error('MT WASM binary missing required exports');
+      }
 
+      const maxWorkers = threads - 1;
       const helpers = [];
-      await Promise.all(Array.from({ length: threads - 1 }, () => new Promise((res, rej) => {
-        const sp = exports.alloc(stackBytes) + stackBytes;
+      await Promise.all(Array.from({ length: maxWorkers }, () => new Promise((res, rej) => {
+        const base = exports.kevala_alloc(stackBytes);
+        const sp = (base + stackBytes) & ~15;
         const worker = new Worker(threadUrl);
         helpers.push(worker);
-        worker.onmessage = res;
+        worker.onmessage = (e) => (e.data === 'ready' ? res() : rej(new Error(`unexpected worker msg: ${e.data}`)));
         worker.onerror = (e) => rej(new Error(`thread failed: ${e.message}`));
         worker.postMessage({ module, memory: mem, sp });
       })));
 
-      exports.set_threads(threads);
+      const t0 = performance.now();
+      while (exports.kevala_mt_worker_count() < maxWorkers) {
+        if (performance.now() - t0 > 5000) {
+          throw new Error(`Timed out waiting for ${maxWorkers} parked workers`);
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      exports.kevala_mt_set_workers(maxWorkers);
       return {
         exports,
         memory: mem,
         threads,
         simd,
         isolated: true,
+        setWorkers(n) {
+          exports.kevala_mt_set_workers(Math.max(0, Math.min(n, maxWorkers)));
+        },
         shutdown() {
-          if (exports.stop_pool) exports.stop_pool();
+          if (exports.kevala_mt_shutdown) exports.kevala_mt_shutdown();
           helpers.forEach((w) => w.terminate());
         },
       };
@@ -167,6 +181,7 @@ export async function createKevalaMT({
     threads: 1,
     simd,
     isolated: false,
+    setWorkers() {},
     shutdown() {},
   };
 }

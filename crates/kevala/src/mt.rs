@@ -22,6 +22,7 @@ pub const JOB_Q8_BATCH: u32 = 4;
 pub const JOB_Q4_ARGMAX: u32 = 5;
 pub const JOB_Q8_ARGMAX: u32 = 6;
 pub const JOB_KERNELS_Q8: u32 = 7;
+pub const JOB_KERNELS_Q8_PREQ: u32 = 8;
 
 #[repr(C, align(64))]
 pub struct Task {
@@ -183,10 +184,10 @@ pub fn worker_loop() {
             let n_workers = TASK.num_workers.load(Ordering::Relaxed).min((MAX_THREADS - 1) as u32);
             let n_total = (n_workers as usize) + 1;
             if tid < n_total {
-                if TASK.kind.load(Ordering::Relaxed) == JOB_KERNELS_Q8 {
-                    crate::kernels::mt_exec_q8(tid, n_total, &mut panel);
-                } else {
-                    crate::gemma3::mt_exec_job(tid, n_total);
+                match TASK.kind.load(Ordering::Relaxed) {
+                    JOB_KERNELS_Q8 => crate::kernels::mt_exec_q8(tid, n_total, &mut panel),
+                    JOB_KERNELS_Q8_PREQ => crate::kernels::mt_exec_q8_preq(tid, n_total),
+                    _ => crate::gemma3::mt_exec_job(tid, n_total),
                 }
                 TASK.done.fetch_add(1, Ordering::AcqRel);
             }
@@ -221,6 +222,21 @@ pub fn dispatch_kernels_q8_and_wait(n_workers: u32, panel: &mut Vec<f32>) {
         core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
     }
     crate::kernels::mt_exec_q8(0, n_total, panel);
+    while TASK.done.load(Ordering::Acquire) < n_workers {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub fn dispatch_kernels_q8_preq_and_wait(n_workers: u32) {
+    let n_total = (n_workers as usize) + 1;
+    TASK.done.store(0, Ordering::Relaxed);
+    TASK.next_row.store(0, Ordering::Relaxed);
+    TASK.epoch.fetch_add(1, Ordering::Release);
+    unsafe {
+        core::arch::wasm32::memory_atomic_notify(TASK.epoch.as_ptr() as *mut i32, u32::MAX);
+    }
+    crate::kernels::mt_exec_q8_preq(0, n_total);
     while TASK.done.load(Ordering::Acquire) < n_workers {
         core::hint::spin_loop();
     }
