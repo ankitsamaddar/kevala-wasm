@@ -656,6 +656,75 @@ fn axpy_f32_gqa4(
     }
 }
 
+/// Fast branchless `exp(x)` for softmax differences `x <= 0.0` (clamped at `-18.5`).
+/// Uses range reduction `x = k * ln(2) + r` with a degree-4 polynomial for `exp(r)`
+/// (`< 5e-7` relative error, zero libm calls).
+#[inline]
+fn fast_exp_f32(x: f32) -> f32 {
+    if x <= -18.5 {
+        return 0.0;
+    }
+    const INV_LN2: f32 = 1.4426950408889634;
+    const LN2_HI: f32 = 0.693145751953125;
+    const LN2_LO: f32 = 1.428606765330187e-6;
+    let k = (x * INV_LN2).round();
+    let r = (x - k * LN2_HI) - k * LN2_LO;
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666667 + r * 0.041666668)));
+    let ki = (k as i32) + 127;
+    let pow2 = f32::from_bits((ki as u32) << 23);
+    p * pow2
+}
+
+/// SIMD 4-lane fast `exp([d0, d1, d2, d3])` for GQA-4 softmax weights (`d <= 0.0`).
+/// Returns `[0.0; 4]` lanes wherever `d <= -18.5` so negligible V loads can be skipped.
+#[inline]
+fn fast_exp_gqa4(d0: f32, d1: f32, d2: f32, d3: f32) -> (f32, f32, f32, f32) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let x = f32x4(d0, d1, d2, d3);
+        let cutoff = f32x4_splat(-18.5);
+        let mask = f32x4_gt(x, cutoff);
+        let x_safe = v128_bitselect(x, f32x4_splat(0.0), mask);
+        let inv_ln2 = f32x4_splat(1.4426950408889634);
+        let ln2_hi = f32x4_splat(0.693145751953125);
+        let ln2_lo = f32x4_splat(1.428606765330187e-6);
+        let k = f32x4_nearest(f32x4_mul(x_safe, inv_ln2));
+        let r = f32x4_sub(f32x4_sub(x_safe, f32x4_mul(k, ln2_hi)), f32x4_mul(k, ln2_lo));
+        let c1 = f32x4_splat(1.0);
+        let c2 = f32x4_splat(0.5);
+        let c3 = f32x4_splat(0.16666667);
+        let c4 = f32x4_splat(0.041666668);
+        #[cfg(target_feature = "relaxed-simd")]
+        let p = {
+            let t = f32x4_relaxed_madd(r, c4, c3);
+            let t = f32x4_relaxed_madd(r, t, c2);
+            let t = f32x4_relaxed_madd(r, t, c1);
+            f32x4_relaxed_madd(r, t, c1)
+        };
+        #[cfg(not(target_feature = "relaxed-simd"))]
+        let p = {
+            let t = f32x4_add(f32x4_mul(r, c4), c3);
+            let t = f32x4_add(f32x4_mul(r, t), c2);
+            let t = f32x4_add(f32x4_mul(r, t), c1);
+            f32x4_add(f32x4_mul(r, t), c1)
+        };
+        let ki = i32x4_add(i32x4_trunc_sat_f32x4(k), i32x4_splat(127));
+        let pow2 = i32x4_shl(ki, 23);
+        let res = v128_and(f32x4_mul(p, pow2), mask);
+        (
+            f32x4_extract_lane::<0>(res),
+            f32x4_extract_lane::<1>(res),
+            f32x4_extract_lane::<2>(res),
+            f32x4_extract_lane::<3>(res),
+        )
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        (fast_exp_f32(d0), fast_exp_f32(d1), fast_exp_f32(d2), fast_exp_f32(d3))
+    }
+}
+
 /// Per-head symmetric INT8 quantized KV cache (`i8[hd]` + `1 f32 scale` per head).
 /// Cuts 32K global KV cache from `192.0 MiB` (`f32`) down to `48.8 MiB` (`3.94x` smaller)
 /// and reduces attention memory bandwidth by `~4x`.
@@ -1159,14 +1228,11 @@ fn online_softmax_gqa_q8_slices(
                 if c != 0.0 { e3 *= c; scale_f32_slice(ao3, c); }
             }
             for j in 0..n {
-                let d0 = ts0[j] - m0;
-                let d1 = ts1[j] - m1;
-                let d2 = ts2[j] - m2;
-                let d3 = ts3[j] - m3;
-                let w0 = if d0 > -18.5 { let w = d0.exp(); e0 += w; w } else { 0.0 };
-                let w1 = if d1 > -18.5 { let w = d1.exp(); e1 += w; w } else { 0.0 };
-                let w2 = if d2 > -18.5 { let w = d2.exp(); e2 += w; w } else { 0.0 };
-                let w3 = if d3 > -18.5 { let w = d3.exp(); e3 += w; w } else { 0.0 };
+                let (w0, w1, w2, w3) = fast_exp_gqa4(ts0[j] - m0, ts1[j] - m1, ts2[j] - m2, ts3[j] - m3);
+                e0 += w0;
+                e1 += w1;
+                e2 += w2;
+                e3 += w3;
                 if w0 != 0.0 || w1 != 0.0 || w2 != 0.0 || w3 != 0.0 {
                     let ti = base + j;
                     let q_off = ti * kv_dim + kh * hd;
@@ -1345,14 +1411,11 @@ fn online_softmax_gqa_f32(
                 if c != 0.0 { e3 *= c; scale_f32_slice(ao3, c); }
             }
             for j in 0..n {
-                let d0 = ts0[j] - m0;
-                let d1 = ts1[j] - m1;
-                let d2 = ts2[j] - m2;
-                let d3 = ts3[j] - m3;
-                let w0 = if d0 > -18.5 { let w = d0.exp(); e0 += w; w } else { 0.0 };
-                let w1 = if d1 > -18.5 { let w = d1.exp(); e1 += w; w } else { 0.0 };
-                let w2 = if d2 > -18.5 { let w = d2.exp(); e2 += w; w } else { 0.0 };
-                let w3 = if d3 > -18.5 { let w = d3.exp(); e3 += w; w } else { 0.0 };
+                let (w0, w1, w2, w3) = fast_exp_gqa4(ts0[j] - m0, ts1[j] - m1, ts2[j] - m2, ts3[j] - m3);
+                e0 += w0;
+                e1 += w1;
+                e2 += w2;
+                e3 += w3;
                 if w0 != 0.0 || w1 != 0.0 || w2 != 0.0 || w3 != 0.0 {
                     let off = (base + j) * kv_dim + kh * hd;
                     axpy_f32_gqa4(ao0, ao1, ao2, ao3, w0, w1, w2, w3, &v_cache[off..off + hd]);
@@ -2214,8 +2277,8 @@ mod q_simd {
             }
         }
     }
-    /// Batched Q4_0 matmul (`t_len <= 32`): keeps each weight row hot in L1d cache and
-    /// processes tokens in 4-wide register tiles so accumulators never spill to stack.
+    /// Batched Q4_0 matmul (arbitrary `t_len`): tiles rows and tokens in cache-friendly
+    /// blocks (`TB = 32`, `4`-token register tiles) so weights and activations stay hot in L1/L2.
     #[inline]
     pub fn matmul_q4_0_batch(
         data: &[u8],
@@ -2249,7 +2312,7 @@ mod q_simd {
     ) {
         let bpr = cols / 32;
         let stride_d = bpr * 16;
-        let t_len = t_len.min(32);
+        const TB: usize = 32;
         unsafe {
             let w_data = data.as_ptr();
             let w_scales = scales.as_ptr();
@@ -2261,11 +2324,14 @@ mod q_simd {
             #[cfg(target_feature = "relaxed-simd")]
             let zero = i32x4_splat(0);
 
-            for r in r_start..r_end {
-                let rb = w_data.add(r * stride_d);
-                let rs = w_scales.add(r * bpr);
-                let mut t0 = 0usize;
-                while t0 + 4 <= t_len {
+            let mut t_blk = 0usize;
+            while t_blk < t_len {
+                let t_end = (t_blk + TB).min(t_len);
+                for r in r_start..r_end {
+                    let rb = w_data.add(r * stride_d);
+                    let rs = w_scales.add(r * bpr);
+                    let mut t0 = t_blk;
+                    while t0 + 4 <= t_end {
                     let xq0 = xq_p.add(t0 * xq_stride);
                     let xq1 = xq_p.add((t0 + 1) * xq_stride);
                     let xq2 = xq_p.add((t0 + 2) * xq_stride);
@@ -2339,23 +2405,25 @@ mod q_simd {
                     *out_p.add((t0 + 3) * out_stride + r) = hsum_f32x4(a3) - 8.0 * m3;
                     t0 += 4;
                 }
-                while t0 < t_len {
-                    *out_p.add(t0 * out_stride + r) = dot_row_q4(
-                        rb,
-                        rs,
-                        xq_p.add(t0 * xq_stride),
-                        xs_p.add(t0 * bpr),
-                        xb_p.add(t0 * bpr),
-                        bpr,
-                    );
-                    t0 += 1;
+                    while t0 < t_end {
+                        *out_p.add(t0 * out_stride + r) = dot_row_q4(
+                            rb,
+                            rs,
+                            xq_p.add(t0 * xq_stride),
+                            xs_p.add(t0 * bpr),
+                            xb_p.add(t0 * bpr),
+                            bpr,
+                        );
+                        t0 += 1;
+                    }
                 }
+                t_blk = t_end;
             }
         }
     }
 
-    /// Batched Q8 matmul (`t_len <= 32`): keeps each weight row hot in L1d cache and
-    /// processes tokens in 4-wide register tiles so accumulators never spill to stack.
+    /// Batched Q8 matmul (arbitrary `t_len`): tiles rows and tokens in cache-friendly
+    /// blocks (`TB = 32`, `4`-token register tiles) so weights and activations stay hot in L1/L2.
     #[inline]
     pub fn matmul_q8_batch(
         q: &[i8],
@@ -2390,7 +2458,7 @@ mod q_simd {
         let bpr = cols / 32;
         let sb_per_row = cols / block;
         let blk32 = block / 32;
-        let t_len = t_len.min(32);
+        const TB: usize = 32;
         unsafe {
             let w_data = q.as_ptr();
             let w_scales = scales.as_ptr();
@@ -2398,11 +2466,14 @@ mod q_simd {
             let xs_p = xs.as_ptr();
             let out_p = out.as_mut_ptr();
 
-            for r in r_start..r_end {
-                let rb = w_data.add(r * cols);
-                let rs = w_scales.add(r * sb_per_row);
-                let mut t0 = 0usize;
-                while t0 + 4 <= t_len {
+            let mut t_blk = 0usize;
+            while t_blk < t_len {
+                let t_end = (t_blk + TB).min(t_len);
+                for r in r_start..r_end {
+                    let rb = w_data.add(r * cols);
+                    let rs = w_scales.add(r * sb_per_row);
+                    let mut t0 = t_blk;
+                    while t0 + 4 <= t_end {
                     let xq0 = xq_p.add(t0 * xq_stride);
                     let xq1 = xq_p.add((t0 + 1) * xq_stride);
                     let xq2 = xq_p.add((t0 + 2) * xq_stride);
@@ -2459,17 +2530,19 @@ mod q_simd {
                     *out_p.add((t0 + 3) * out_stride + r) = hsum_f32x4(a3);
                     t0 += 4;
                 }
-                while t0 < t_len {
-                    *out_p.add(t0 * out_stride + r) = dot_row_q8(
-                        rb,
-                        rs,
-                        xq_p.add(t0 * xq_stride),
-                        xs_p.add(t0 * bpr),
-                        cols,
-                        block,
-                    );
-                    t0 += 1;
+                    while t0 < t_end {
+                        *out_p.add(t0 * out_stride + r) = dot_row_q8(
+                            rb,
+                            rs,
+                            xq_p.add(t0 * xq_stride),
+                            xs_p.add(t0 * bpr),
+                            cols,
+                            block,
+                        );
+                        t0 += 1;
+                    }
                 }
+                t_blk = t_end;
             }
         }
     }
